@@ -7,6 +7,7 @@ use alloy_eips::merge::EPOCH_SLOTS;
 use alloy_primitives::{Address, BlockNumber, Bytes, StorageKey, StorageValue, B256};
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
+    models::BlockNumberAddress,
     table::Table,
     tables,
     transaction::DbTx,
@@ -34,6 +35,13 @@ use reth_trie_db::{
 };
 
 use std::{fmt::Debug, marker::PhantomData, sync::Arc};
+
+/// Largest unindexed range that historical reads scan instead of failing with
+/// [`ProviderError::HistoryStateInconsistent`].
+///
+/// The scan does one changeset lookup per unindexed block for every key that reaches it, and most
+/// keys (those untouched in the range) scan all of it, so read latency grows linearly with this.
+const MAX_PIPELINE_GAP_FOR_FALLBACK: BlockNumber = 100_000;
 
 type DbStateRoot<'a, TX, A> = StateRoot<
     reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
@@ -138,7 +146,8 @@ pub struct HistoricalStateProviderRef<
     lowest_available_blocks: LowestAvailableBlocks,
     /// Cached pipeline consistency info. When the Execution stage checkpoint is ahead of the
     /// history index checkpoint, `PlainState` has been advanced beyond history coverage and the
-    /// `InPlainState` fallback would return data from a future block.
+    /// `InPlainState` fallback would return data from a future block. The history index
+    /// checkpoints also bound which `RocksDB` history entries are visible.
     pipeline_consistency: PipelineConsistency,
     /// Marker for the provider's node primitives.
     _primitives: PhantomData<N>,
@@ -210,7 +219,8 @@ where
             return Err(ProviderError::StateAtBlockPruned(self.block_number))
         }
 
-        let visible_tip = self.provider.best_block_number()?;
+        let visible_tip =
+            self.history_visible_tip(self.pipeline_consistency.account_history_tip)?;
 
         self.provider.with_rocksdb_snapshot(|rocksdb_ref| {
             let mut reader = EitherReader::new_accounts_history(self.provider, rocksdb_ref)?;
@@ -238,7 +248,8 @@ where
             return Err(ProviderError::StateAtBlockPruned(self.block_number))
         }
 
-        let visible_tip = self.provider.best_block_number()?;
+        let visible_tip =
+            self.history_visible_tip(self.pipeline_consistency.storage_history_tip)?;
 
         self.provider.with_rocksdb_snapshot(|rocksdb_ref| {
             let mut reader = EitherReader::new_storages_history(self.provider, rocksdb_ref)?;
@@ -250,6 +261,166 @@ where
                 visible_tip,
             )
         })
+    }
+
+    /// Returns the highest block whose `RocksDB` history entries this provider may use.
+    ///
+    /// `RocksDB` is committed before MDBX, so every entry up to the history index checkpoint in
+    /// this provider's MDBX snapshot is present, while entries above it may belong to a write the
+    /// snapshot can't see yet. Without checkpoint info, falls back to the best block.
+    fn history_visible_tip(&self, history_tip: Option<BlockNumber>) -> ProviderResult<BlockNumber> {
+        match (self.pipeline_consistency.execution_tip, history_tip) {
+            (_, Some(tip)) => Ok(tip),
+            // The history index stage has never run, so nothing is indexed.
+            (Some(_), None) => Ok(0),
+            (None, None) => self.provider.best_block_number(),
+        }
+    }
+
+    fn earliest_account_changeset_from(
+        &self,
+        address: Address,
+        from_block: BlockNumber,
+        through_block: BlockNumber,
+    ) -> ProviderResult<Option<(BlockNumber, Option<Account>)>>
+    where
+        Provider: StorageSettingsCache,
+    {
+        if from_block > through_block {
+            return Ok(None)
+        }
+
+        if self.provider.cached_storage_settings().storage_v2 {
+            for block in from_block..=through_block {
+                if let Some(account_before) =
+                    self.provider.get_account_before_block(block, address)?
+                {
+                    return Ok(Some((block, account_before.info)))
+                }
+            }
+            return Ok(None)
+        }
+
+        let mut cursor = self.tx().cursor_dup_read::<tables::AccountChangeSets>()?;
+        for block in from_block..=through_block {
+            if let Some(account_before) = cursor.seek_by_key_subkey(block, address)? &&
+                account_before.address == address
+            {
+                return Ok(Some((block, account_before.info)))
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn earliest_storage_changeset_from(
+        &self,
+        address: Address,
+        storage_key: StorageKey,
+        from_block: BlockNumber,
+        through_block: BlockNumber,
+    ) -> ProviderResult<Option<(BlockNumber, StorageValue)>>
+    where
+        Provider: StorageSettingsCache,
+    {
+        if from_block > through_block {
+            return Ok(None)
+        }
+
+        if self.provider.cached_storage_settings().storage_v2 {
+            for block in from_block..=through_block {
+                if let Some(entry) =
+                    self.provider.get_storage_before_block(block, address, storage_key)?
+                {
+                    return Ok(Some((block, entry.value)))
+                }
+            }
+            return Ok(None)
+        }
+
+        let mut cursor = self.tx().cursor_dup_read::<tables::StorageChangeSets>()?;
+        for block in from_block..=through_block {
+            if let Some(entry) =
+                cursor.seek_by_key_subkey(BlockNumberAddress((block, address)), storage_key)? &&
+                entry.key == storage_key
+            {
+                return Ok(Some((block, entry.value)))
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Whether a key the history index reports as never written may still have been written in
+    /// the unindexed range before `self.block_number`.
+    const fn may_be_written_in_gap(
+        &self,
+        inconsistency: Option<(BlockNumber, BlockNumber)>,
+    ) -> bool {
+        match inconsistency {
+            Some((_, history_tip)) => self.block_number > history_tip.saturating_add(1),
+            None => false,
+        }
+    }
+
+    const fn pipeline_gap_error(
+        &self,
+        execution_tip: BlockNumber,
+        history_tip: BlockNumber,
+    ) -> ProviderError {
+        ProviderError::HistoryStateInconsistent {
+            block: self.block_number,
+            execution_tip,
+            history_tip,
+        }
+    }
+
+    fn account_from_pipeline_gap(
+        &self,
+        address: Address,
+        execution_tip: BlockNumber,
+        history_tip: BlockNumber,
+    ) -> ProviderResult<Option<Option<Account>>>
+    where
+        Provider: StorageSettingsCache,
+    {
+        if execution_tip.saturating_sub(history_tip) > MAX_PIPELINE_GAP_FOR_FALLBACK {
+            return Err(self.pipeline_gap_error(execution_tip, history_tip))
+        }
+
+        let first_unindexed_block = history_tip.saturating_add(1);
+        let scan_from = first_unindexed_block.max(self.block_number);
+        match self.earliest_account_changeset_from(address, scan_from, execution_tip)? {
+            None => Ok(None),
+            Some((_, account_before)) => Ok(Some(account_before)),
+        }
+    }
+
+    fn storage_from_pipeline_gap(
+        &self,
+        address: Address,
+        storage_key: StorageKey,
+        execution_tip: BlockNumber,
+        history_tip: BlockNumber,
+    ) -> ProviderResult<Option<StorageValue>>
+    where
+        Provider: StorageSettingsCache,
+    {
+        if execution_tip.saturating_sub(history_tip) > MAX_PIPELINE_GAP_FOR_FALLBACK {
+            return Err(self.pipeline_gap_error(execution_tip, history_tip))
+        }
+
+        let first_unindexed_block = history_tip.saturating_add(1);
+        let scan_from = first_unindexed_block.max(self.block_number);
+        match self.earliest_storage_changeset_from(
+            address,
+            storage_key,
+            scan_from,
+            execution_tip,
+        )? {
+            None => Ok(None),
+            Some((_, value_before)) => Ok(Some(value_before)),
+        }
     }
 
     /// Resolves a storage value by looking up the given key in history, changesets, or
@@ -265,7 +436,12 @@ where
         Provider: StorageSettingsCache + RocksDBProviderFactory + NodePrimitivesProvider,
     {
         match self.storage_history_lookup(address, lookup_key)? {
-            HistoryInfo::NotYetWritten => Ok(None),
+            HistoryInfo::NotYetWritten
+                if !self
+                    .may_be_written_in_gap(self.pipeline_consistency.storage_inconsistency()) =>
+            {
+                Ok(None)
+            }
             HistoryInfo::InChangeset(changeset_block_number) => self
                 .provider
                 .get_storage_before_block(changeset_block_number, address, lookup_key)?
@@ -276,15 +452,17 @@ where
                 })
                 .map(|entry| entry.value)
                 .map(Some),
-            HistoryInfo::InPlainState | HistoryInfo::MaybeInPlainState => {
+            // A slot first written inside the unindexed range has no index entry yet, so it can
+            // come back as `NotYetWritten` even though it is set at this block.
+            HistoryInfo::NotYetWritten |
+            HistoryInfo::InPlainState |
+            HistoryInfo::MaybeInPlainState => {
                 if let Some((exec_tip, hist_tip)) =
-                    self.pipeline_consistency.storage_inconsistency()
+                    self.pipeline_consistency.storage_inconsistency() &&
+                    let Some(value) =
+                        self.storage_from_pipeline_gap(address, lookup_key, exec_tip, hist_tip)?
                 {
-                    return Err(ProviderError::HistoryStateInconsistent {
-                        block: self.block_number,
-                        execution_tip: exec_tip,
-                        history_tip: hist_tip,
-                    })
+                    return Ok(Some(value))
                 }
                 if self.provider.cached_storage_settings().use_hashed_state() {
                     let hashed_address = alloy_primitives::keccak256(address);
@@ -389,7 +567,12 @@ where
     /// Get basic account information.
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         match self.account_history_lookup(*address)? {
-            HistoryInfo::NotYetWritten => Ok(None),
+            HistoryInfo::NotYetWritten
+                if !self
+                    .may_be_written_in_gap(self.pipeline_consistency.account_inconsistency()) =>
+            {
+                Ok(None)
+            }
             HistoryInfo::InChangeset(changeset_block_number) => {
                 // Use ChangeSetReader trait method to get the account from changesets
                 self.provider
@@ -400,15 +583,17 @@ where
                     })
                     .map(|account_before| account_before.info)
             }
-            HistoryInfo::InPlainState | HistoryInfo::MaybeInPlainState => {
+            // An account first written inside the unindexed range has no index entry yet, so it
+            // can come back as `NotYetWritten` even though it exists at this block.
+            HistoryInfo::NotYetWritten |
+            HistoryInfo::InPlainState |
+            HistoryInfo::MaybeInPlainState => {
                 if let Some((exec_tip, hist_tip)) =
-                    self.pipeline_consistency.account_inconsistency()
+                    self.pipeline_consistency.account_inconsistency() &&
+                    let Some(account) =
+                        self.account_from_pipeline_gap(*address, exec_tip, hist_tip)?
                 {
-                    return Err(ProviderError::HistoryStateInconsistent {
-                        block: self.block_number,
-                        execution_tip: exec_tip,
-                        history_tip: hist_tip,
-                    })
+                    return Ok(account)
                 }
                 if self.provider.cached_storage_settings().use_hashed_state() {
                     let hashed_address = alloy_primitives::keccak256(address);
@@ -810,10 +995,12 @@ reth_storage_api::macros::delegate_provider_impls!(HistoricalStateProvider<Provi
 /// in its own MDBX write transaction **before** the `IndexAccountHistoryStage` and
 /// `IndexStorageHistoryStage` commit the corresponding history indices. This creates a window
 /// where `HistoricalStateProvider` would incorrectly fall back to `InPlainState` and return
-/// data from a future block.
+/// data from a future block. On storage v2 the Execution stage indexes history in the same commit
+/// once the index has caught up, so the window only exists while the index is being rebuilt.
 ///
 /// When the Execution checkpoint is ahead of the history index checkpoint, we know `PlainState`
-/// has been silently advanced and the `InPlainState` path must not be used.
+/// has been silently advanced. Reads that would fall back to it, or that the index reports as
+/// never written, first scan the unindexed changesets, see `MAX_PIPELINE_GAP_FOR_FALLBACK`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineConsistency {
     /// Block number up to which the Execution stage has committed `PlainState`.
@@ -846,6 +1033,16 @@ impl PipelineConsistency {
             (Some(exec), None) => Some((exec, 0)),
             _ => None,
         }
+    }
+
+    /// Returns `true` if the latest state is the state after `block_number`.
+    ///
+    /// During a pipeline run Execution moves past the reported best block, so the latest state
+    /// tables then hold a later state than the best block's.
+    pub fn is_latest_state_at(&self, block_number: BlockNumber) -> bool {
+        self.execution_tip.is_none_or(|tip| tip == block_number) &&
+            self.account_inconsistency().is_none() &&
+            self.storage_inconsistency().is_none()
     }
 }
 
@@ -963,28 +1160,36 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::needs_prev_shard_check;
+    use super::{needs_prev_shard_check, MAX_PIPELINE_GAP_FOR_FALLBACK};
     use crate::{
         providers::state::historical::{HistoryInfo, LowestAvailableBlocks, PipelineConsistency},
-        test_utils::create_test_provider_factory,
-        AccountReader, HistoricalStateProvider, HistoricalStateProviderRef, RocksDBProviderFactory,
-        StateProvider,
+        test_utils::{create_test_provider_factory, MockNodeTypesWithDB},
+        AccountReader, BlockWriter, HistoricalStateProvider, HistoricalStateProviderRef,
+        ProviderFactory, RocksDBProviderFactory, StateProvider,
     };
-    use alloy_primitives::{address, b256, Address, B256, U256};
+    use alloy_primitives::{address, b256, keccak256, Address, BlockNumber, B256, U256};
     use reth_db_api::{
-        models::{storage_sharded_key::StorageShardedKey, AccountBeforeTx, ShardedKey},
+        models::{
+            storage_sharded_key::StorageShardedKey, AccountBeforeTx, ShardedKey, StorageSettings,
+        },
         tables,
         transaction::{DbTx, DbTxMut},
         BlockNumberList,
     };
+    use reth_execution_types::ExecutionOutcome;
     use reth_primitives_traits::{Account, StorageEntry};
+    use reth_stages_types::{StageCheckpoint, StageId};
     use reth_storage_api::{
         BlockHashReader, BlockNumReader, ChangeSetReader, DBProvider, DatabaseProviderFactory,
         NodePrimitivesProvider, PruneCheckpointReader, StageCheckpointReader,
-        StorageChangeSetReader, StorageSettingsCache,
+        StageCheckpointWriter, StorageChangeSetReader, StorageSettingsCache,
+        TryIntoHistoricalStateProvider,
     };
     use reth_storage_errors::provider::ProviderError;
+    use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
     use reth_trie_db::ChangesetCache;
+    use revm_database::BundleState;
+    use std::collections::HashMap;
 
     const ADDRESS: Address = address!("0x0000000000000000000000000000000000000001");
     const HIGHER_ADDRESS: Address = address!("0x0000000000000000000000000000000000000005");
@@ -1599,6 +1804,7 @@ mod tests {
         let tx = factory.provider_rw().unwrap().into_tx();
 
         let no_history_addr = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let gap_changed_addr = address!("ffffffffffffffffffffffffffffffffffffffff");
 
         // History index for ADDRESS: modified at blocks 3, 7, 10, 15
         tx.put::<tables::AccountsHistory>(
@@ -1611,10 +1817,17 @@ mod tests {
             BlockNumberList::new([10, 15]).unwrap(),
         )
         .unwrap();
+        tx.put::<tables::AccountsHistory>(
+            ShardedKey { key: gap_changed_addr, highest_block_number: u64::MAX },
+            BlockNumberList::new([15]).unwrap(),
+        )
+        .unwrap();
 
         // Changesets for ADDRESS
         let acc_at7 = Account { nonce: 7, balance: U256::ZERO, bytecode_hash: None };
         let acc_at10 = Account { nonce: 10, balance: U256::ZERO, bytecode_hash: None };
+        let gap_acc_at15 = Account { nonce: 15, balance: U256::ZERO, bytecode_hash: None };
+        let gap_acc_before_20 = Account { nonce: 20, balance: U256::ZERO, bytecode_hash: None };
         tx.put::<tables::AccountChangeSets>(
             7,
             AccountBeforeTx { address: ADDRESS, info: Some(acc_at7) },
@@ -1625,19 +1838,31 @@ mod tests {
             AccountBeforeTx { address: ADDRESS, info: Some(acc_at10) },
         )
         .unwrap();
+        tx.put::<tables::AccountChangeSets>(
+            15,
+            AccountBeforeTx { address: gap_changed_addr, info: Some(gap_acc_at15) },
+        )
+        .unwrap();
+        tx.put::<tables::AccountChangeSets>(
+            20,
+            AccountBeforeTx { address: gap_changed_addr, info: Some(gap_acc_before_20) },
+        )
+        .unwrap();
 
         // PlainState
         let acc_plain = Account { nonce: 100, balance: U256::ZERO, bytecode_hash: None };
         let no_hist_plain = Account { nonce: 999, balance: U256::from(999), bytecode_hash: None };
+        let gap_acc_plain = Account { nonce: 200, balance: U256::ZERO, bytecode_hash: None };
         tx.put::<tables::PlainAccountState>(ADDRESS, acc_plain).unwrap();
         tx.put::<tables::PlainAccountState>(no_history_addr, no_hist_plain).unwrap();
+        tx.put::<tables::PlainAccountState>(gap_changed_addr, gap_acc_plain).unwrap();
         tx.commit().unwrap();
 
         let db = factory.provider().unwrap();
 
-        // Simulate inconsistency: Execution=200, HistoryIndex=15
+        // Simulate inconsistency: Execution=30, HistoryIndex=15
         let inconsistent = PipelineConsistency {
-            execution_tip: Some(200),
+            execution_tip: Some(30),
             account_history_tip: Some(15),
             storage_history_tip: Some(15),
         };
@@ -1649,28 +1874,62 @@ mod tests {
         assert!(result.is_ok(), "Changeset path should work during inconsistency: {result:?}");
         assert_eq!(result.unwrap().unwrap().nonce, 7);
 
-        // Test 2: ADDRESS at block 16 → no entry after 16 → InPlainState → BLOCKED
+        // Test 2: ADDRESS at block 16 → no gap changeset → PlainState is still correct
         let provider = HistoricalStateProviderRef::new(&db, 16, ChangesetCache::new())
             .with_pipeline_consistency(inconsistent);
         let result = provider.basic_account(&ADDRESS);
         assert!(
-            matches!(result, Err(ProviderError::HistoryStateInconsistent { .. })),
-            "InPlainState should be blocked: {result:?}"
+            matches!(result, Ok(Some(acc)) if acc == acc_plain),
+            "Unchanged gap account should use PlainState: {result:?}"
         );
 
-        // Test 3: no_history_addr at block 5 → never written to history → NotYetWritten → Ok(None)
-        // This is correct: accounts that never existed in history return None regardless of
-        // pipeline consistency, because they were never modified by any block.
+        // Test 3: gap_changed_addr at block 16 → first gap changeset at block 20, so the
+        // account-before value for block 20 is the state at block 16.
+        let provider = HistoricalStateProviderRef::new(&db, 16, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.basic_account(&gap_changed_addr);
+        assert!(
+            matches!(result, Ok(Some(acc)) if acc == gap_acc_before_20),
+            "Future gap changeset should recover the historical account: {result:?}"
+        );
+
+        // Test 4: gap_changed_addr at block 25 → no gap changeset at or after the query,
+        // so PlainState is correct.
+        let provider = HistoricalStateProviderRef::new(&db, 25, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.basic_account(&gap_changed_addr);
+        assert!(
+            matches!(result, Ok(Some(acc)) if acc == gap_acc_plain),
+            "Gap changeset before query should fall through to PlainState: {result:?}"
+        );
+
+        // Test 5: large gaps are rejected without probing every block.
+        let large_gap = PipelineConsistency {
+            execution_tip: Some(15 + MAX_PIPELINE_GAP_FOR_FALLBACK + 1),
+            account_history_tip: Some(15),
+            storage_history_tip: Some(15),
+        };
+        let provider = HistoricalStateProviderRef::new(&db, 16, ChangesetCache::new())
+            .with_pipeline_consistency(large_gap);
+        let result = provider.basic_account(&ADDRESS);
+        assert!(
+            matches!(result, Err(ProviderError::HistoryStateInconsistent { .. })),
+            "Large pipeline gap should be blocked: {result:?}"
+        );
+
+        // Test 6: no_history_addr at block 5 → never written to history → NotYetWritten → Ok(None)
+        // Block 5 is at or below the history tip, so the index covers every block before it and
+        // no unindexed write can precede it.
         let provider = HistoricalStateProviderRef::new(&db, 5, ChangesetCache::new())
             .with_pipeline_consistency(inconsistent);
         let result = provider.basic_account(&no_history_addr);
         assert!(matches!(result, Ok(None)), "Never-written account should return None: {result:?}");
 
-        // Test 4: Same queries with consistent pipeline → all succeed
+        // Test 7: Same queries with consistent pipeline → all succeed
         let consistent = PipelineConsistency {
-            execution_tip: Some(200),
-            account_history_tip: Some(200),
-            storage_history_tip: Some(200),
+            execution_tip: Some(30),
+            account_history_tip: Some(30),
+            storage_history_tip: Some(30),
         };
 
         let provider = HistoricalStateProviderRef::new(&db, 16, ChangesetCache::new())
@@ -1683,5 +1942,341 @@ mod tests {
             .with_pipeline_consistency(consistent);
         let result = provider.basic_account(&no_history_addr);
         assert!(result.is_ok(), "Should succeed when consistent: {result:?}");
+    }
+
+    /// Tests the gap changeset probe logic.
+    ///
+    /// The key scenario is: an account's last indexed modification is at or below `hist_tip`, so
+    /// history lookup returns `InPlainState`, but the same account is modified again somewhere in
+    /// the unindexed gap `(hist_tip, exec_tip]`. Without probing the gap, `PlainState` would be
+    /// returned even when it reflects a later value than the queried block.
+    #[test]
+    fn pipeline_consistency_gap_changeset_probe() {
+        let factory = create_test_provider_factory();
+        let tx = factory.provider_rw().unwrap().into_tx();
+
+        tx.put::<tables::AccountsHistory>(
+            ShardedKey { key: ADDRESS, highest_block_number: u64::MAX },
+            BlockNumberList::new([10, 15]).unwrap(),
+        )
+        .unwrap();
+
+        let acc_before_gap = Account { nonce: 20, balance: U256::ZERO, bytecode_hash: None };
+        tx.put::<tables::AccountChangeSets>(
+            25,
+            AccountBeforeTx { address: ADDRESS, info: Some(acc_before_gap) },
+        )
+        .unwrap();
+
+        let acc_plain = Account { nonce: 99, balance: U256::ZERO, bytecode_hash: None };
+        tx.put::<tables::PlainAccountState>(ADDRESS, acc_plain).unwrap();
+        tx.commit().unwrap();
+
+        let db = factory.provider().unwrap();
+
+        let inconsistent = PipelineConsistency {
+            execution_tip: Some(50),
+            account_history_tip: Some(20),
+            storage_history_tip: Some(20),
+        };
+
+        // Case A: query before hist_tip, first gap modification is after the query.
+        let provider = HistoricalStateProviderRef::new(&db, 18, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.basic_account(&ADDRESS);
+        assert!(result.is_ok(), "Case A: gap-probe path should succeed: {result:?}");
+        assert_eq!(
+            result.unwrap().unwrap().nonce,
+            acc_before_gap.nonce,
+            "Case A: should return account_before of earliest gap changeset"
+        );
+
+        // Case B: query after hist_tip, first gap modification is still after the query.
+        let provider = HistoricalStateProviderRef::new(&db, 22, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.basic_account(&ADDRESS);
+        assert!(result.is_ok(), "Case B: gap > hist_tip with c > block_number: {result:?}");
+        assert_eq!(
+            result.unwrap().unwrap().nonce,
+            acc_before_gap.nonce,
+            "Case B: should return account_before of earliest gap changeset"
+        );
+
+        // Case C: the only gap modification is before the queried block, and there are no later
+        // changes. PlainState is correct because the value at block 30 equals the value at the
+        // execution tip.
+        let provider = HistoricalStateProviderRef::new(&db, 30, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.basic_account(&ADDRESS);
+        assert!(
+            result.is_ok(),
+            "Case C: no changeset after block_number -> PlainState: {result:?}"
+        );
+        assert_eq!(
+            result.unwrap().unwrap().nonce,
+            acc_plain.nonce,
+            "Case C: should return PlainState when no modification exists after block_number"
+        );
+
+        // Case D: large gaps are rejected immediately to avoid a slow scan.
+        let huge_gap = PipelineConsistency {
+            execution_tip: Some(20 + MAX_PIPELINE_GAP_FOR_FALLBACK + 1),
+            account_history_tip: Some(20),
+            storage_history_tip: Some(20),
+        };
+        let provider = HistoricalStateProviderRef::new(&db, 18, ChangesetCache::new())
+            .with_pipeline_consistency(huge_gap);
+        let result = provider.basic_account(&ADDRESS);
+        assert!(
+            matches!(result, Err(ProviderError::HistoryStateInconsistent { .. })),
+            "Case D: large gap must immediately return error: {result:?}"
+        );
+    }
+
+    #[test]
+    fn pipeline_consistency_storage_gap_fallback() {
+        let factory = create_test_provider_factory();
+        let tx = factory.provider_rw().unwrap().into_tx();
+
+        tx.put::<tables::StoragesHistory>(
+            StorageShardedKey {
+                address: ADDRESS,
+                sharded_key: ShardedKey { key: STORAGE, highest_block_number: u64::MAX },
+            },
+            BlockNumberList::new([15]).unwrap(),
+        )
+        .unwrap();
+
+        let entry_at15 = StorageEntry { key: STORAGE, value: U256::from(15) };
+        let entry_before_20 = StorageEntry { key: STORAGE, value: U256::from(20) };
+        let entry_plain = StorageEntry { key: STORAGE, value: U256::from(200) };
+        tx.put::<tables::StorageChangeSets>((15, ADDRESS).into(), entry_at15).unwrap();
+        tx.put::<tables::StorageChangeSets>((20, ADDRESS).into(), entry_before_20).unwrap();
+        tx.put::<tables::PlainStorageState>(ADDRESS, entry_plain).unwrap();
+        tx.commit().unwrap();
+
+        let db = factory.provider().unwrap();
+        let inconsistent = PipelineConsistency {
+            execution_tip: Some(30),
+            account_history_tip: Some(15),
+            storage_history_tip: Some(15),
+        };
+
+        let provider = HistoricalStateProviderRef::new(&db, 16, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.storage(ADDRESS, STORAGE);
+        assert!(
+            matches!(result, Ok(Some(value)) if value == entry_before_20.value),
+            "Future gap changeset should recover the historical storage value: {result:?}"
+        );
+
+        let provider = HistoricalStateProviderRef::new(&db, 25, ChangesetCache::new())
+            .with_pipeline_consistency(inconsistent);
+        let result = provider.storage(ADDRESS, STORAGE);
+        assert!(
+            matches!(result, Ok(Some(value)) if value == entry_plain.value),
+            "Gap changeset before query should fall through to PlainState: {result:?}"
+        );
+    }
+
+    /// Builds a v2 database where `ADDRESS` and its `STORAGE` slot are written at blocks 3, 7, 10
+    /// and 15. The value before each write is that block's number and the current value is 100,
+    /// so the state after block `n` holds the value of the first write above `n`.
+    fn v2_factory_with_writes_at_3_7_10_15() -> ProviderFactory<MockNodeTypesWithDB> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+
+        let account = |nonce| Account { nonce, balance: U256::from(1000), bytecode_hash: None };
+        let info = |nonce: u64| -> revm_state::AccountInfo { account(nonce).into() };
+        let slot = U256::from_be_bytes(*STORAGE);
+
+        type Revert = Vec<(Address, Option<Option<revm_state::AccountInfo>>, Vec<(U256, U256)>)>;
+        let mut reverts: Vec<Revert> = vec![Vec::new(); 16];
+        for block in [3u64, 7, 10, 15] {
+            reverts[block as usize] =
+                vec![(ADDRESS, Some(Some(info(block))), vec![(slot, U256::from(block))])];
+        }
+        let storage = HashMap::from_iter([(slot, (U256::from(3), U256::from(100)))]);
+        let bundle =
+            BundleState::new([(ADDRESS, Some(info(3)), Some(info(100)), storage)], reverts, []);
+
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            0..=15,
+            BlockRangeParams { parent: Some(B256::ZERO), tx_count: 0..1, ..Default::default() },
+        );
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks.into_iter().map(|block| block.try_recover().unwrap()).collect(),
+                &ExecutionOutcome { bundle, first_block: 0, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::HashedAccounts>(keccak256(ADDRESS), account(100))
+            .unwrap();
+        provider_rw
+            .tx_ref()
+            .put::<tables::HashedStorages>(
+                keccak256(ADDRESS),
+                StorageEntry { key: keccak256(STORAGE), value: U256::from(100) },
+            )
+            .unwrap();
+        provider_rw.commit().unwrap();
+        factory
+    }
+
+    fn set_stage_checkpoints(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        checkpoints: &[(StageId, BlockNumber)],
+    ) {
+        let provider_rw = factory.provider_rw().unwrap();
+        for (id, block) in checkpoints {
+            provider_rw.save_stage_checkpoint(*id, StageCheckpoint::new(*block)).unwrap();
+        }
+        provider_rw.commit().unwrap();
+    }
+
+    /// Nonce and `STORAGE` value of `ADDRESS` after `block`, read through the entry point RPC uses.
+    fn state_after(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        block: BlockNumber,
+    ) -> (Option<u64>, Option<U256>) {
+        let state = factory.provider().unwrap().try_into_history_at_block(block).unwrap();
+        let nonce = state.basic_account(&ADDRESS).unwrap().map(|account| account.nonce);
+        (nonce, state.storage(ADDRESS, STORAGE).unwrap())
+    }
+
+    #[test]
+    fn v2_history_reads_when_synced() {
+        let factory = v2_factory_with_writes_at_3_7_10_15();
+        set_stage_checkpoints(
+            &factory,
+            &[
+                (StageId::Execution, 15),
+                (StageId::IndexStorageHistory, 15),
+                (StageId::IndexAccountHistory, 15),
+                (StageId::Finish, 15),
+            ],
+        );
+
+        assert_eq!(state_after(&factory, 9), (Some(10), Some(U256::from(10))));
+        assert_eq!(state_after(&factory, 15), (Some(100), Some(U256::from(100))));
+    }
+
+    /// Both history index stages have indexed the run up to Execution, but Finish still reports
+    /// the previous head.
+    #[test]
+    fn v2_history_reads_see_index_above_finish() {
+        let factory = v2_factory_with_writes_at_3_7_10_15();
+        set_stage_checkpoints(
+            &factory,
+            &[
+                (StageId::Execution, 15),
+                (StageId::IndexStorageHistory, 15),
+                (StageId::IndexAccountHistory, 15),
+                (StageId::Finish, 5),
+            ],
+        );
+
+        assert_eq!(state_after(&factory, 4), (Some(7), Some(U256::from(7))));
+    }
+
+    /// The storage index stage has finished the run while the account index stage has not.
+    #[test]
+    fn v2_history_reads_while_account_index_runs() {
+        let factory = v2_factory_with_writes_at_3_7_10_15();
+        set_stage_checkpoints(
+            &factory,
+            &[
+                (StageId::Execution, 15),
+                (StageId::IndexStorageHistory, 15),
+                (StageId::IndexAccountHistory, 5),
+                (StageId::Finish, 5),
+            ],
+        );
+
+        assert_eq!(state_after(&factory, 4), (Some(7), Some(U256::from(7))));
+    }
+
+    /// A run stopped after the index stages and before Finish, and the next run executed further.
+    #[test]
+    fn v2_history_reads_after_interrupted_run() {
+        let factory = v2_factory_with_writes_at_3_7_10_15();
+        set_stage_checkpoints(
+            &factory,
+            &[
+                (StageId::Execution, 15),
+                (StageId::IndexStorageHistory, 12),
+                (StageId::IndexAccountHistory, 12),
+                (StageId::Finish, 5),
+            ],
+        );
+
+        assert_eq!(state_after(&factory, 4), (Some(7), Some(U256::from(7))));
+    }
+
+    /// A key first written inside the unindexed range has no history index entry, so the lookup
+    /// reports it as never written. Happens when Finish is ahead of the index checkpoints, e.g.
+    /// after `db migrate-v2` resets only the index checkpoints.
+    #[test]
+    fn history_reads_key_first_written_in_unindexed_range() {
+        const NEW_ADDR: Address = address!("0x00000000000000000000000000000000000000aa");
+        let factory = create_test_provider_factory();
+        let provider_rw = factory.provider_rw().unwrap();
+        let tx = provider_rw.tx_ref();
+
+        // NEW_ADDR and its slot are created at block 13, above the history index checkpoint.
+        tx.put::<tables::AccountChangeSets>(13, AccountBeforeTx { address: NEW_ADDR, info: None })
+            .unwrap();
+        tx.put::<tables::StorageChangeSets>(
+            (13, NEW_ADDR).into(),
+            StorageEntry { key: STORAGE, value: U256::ZERO },
+        )
+        .unwrap();
+        let created = Account { nonce: 1, balance: U256::from(5), bytecode_hash: None };
+        tx.put::<tables::PlainAccountState>(NEW_ADDR, created).unwrap();
+        tx.put::<tables::PlainStorageState>(
+            NEW_ADDR,
+            StorageEntry { key: STORAGE, value: U256::from(42) },
+        )
+        .unwrap();
+        for (id, block) in [
+            (StageId::Execution, 15),
+            (StageId::IndexStorageHistory, 12),
+            (StageId::IndexAccountHistory, 12),
+            (StageId::Finish, 15),
+        ] {
+            provider_rw.save_stage_checkpoint(id, StageCheckpoint::new(block)).unwrap();
+        }
+        provider_rw.commit().unwrap();
+
+        let read = |block| {
+            let state = factory.provider().unwrap().try_into_history_at_block(block).unwrap();
+            (state.basic_account(&NEW_ADDR).unwrap(), state.storage(NEW_ADDR, STORAGE).unwrap())
+        };
+        assert_eq!(read(12), (None, None));
+        assert_eq!(read(14), (Some(created), Some(U256::from(42))));
+        assert_eq!(read(15), (Some(created), Some(U256::from(42))));
+    }
+
+    /// Finish reports block 5 while Execution and the history index are already at 15, so the
+    /// latest state no longer is the state after block 5.
+    #[test]
+    fn history_read_at_head_while_execution_is_ahead() {
+        let factory = v2_factory_with_writes_at_3_7_10_15();
+        set_stage_checkpoints(
+            &factory,
+            &[
+                (StageId::Execution, 15),
+                (StageId::IndexStorageHistory, 15),
+                (StageId::IndexAccountHistory, 15),
+                (StageId::Finish, 5),
+            ],
+        );
+
+        assert_eq!(state_after(&factory, 5), (Some(7), Some(U256::from(7))));
     }
 }

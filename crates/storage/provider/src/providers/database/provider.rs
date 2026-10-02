@@ -336,8 +336,8 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
 
     /// Reads pipeline stage checkpoints and builds [`PipelineConsistency`] info.
     ///
-    /// During pipeline sync the Execution stage commits `PlainState` before the history index
-    /// stages run. This helper detects that gap so [`HistoricalStateProviderRef`] can reject
+    /// During pipeline sync the Execution stage can commit `PlainState` before the history index
+    /// stages run. This helper detects that gap so [`HistoricalStateProviderRef`] doesn't serve
     /// `InPlainState` reads that would return data from a future block.
     fn build_pipeline_consistency(&self) -> ProviderResult<PipelineConsistency> {
         let execution_tip = self.get_stage_checkpoint(StageId::Execution)?.map(|c| c.block_number);
@@ -358,8 +358,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
         let pipeline_consistency = self.build_pipeline_consistency()?;
         if block_number == self.best_block_number().unwrap_or_default() &&
             block_number == self.last_block_number().unwrap_or_default() &&
-            pipeline_consistency.account_inconsistency().is_none() &&
-            pipeline_consistency.storage_inconsistency().is_none()
+            pipeline_consistency.is_latest_state_at(block_number)
         {
             return Ok(Box::new(LatestStateProviderRef::new(self)))
         }
@@ -1095,14 +1094,11 @@ impl<TX: DbTx + 'static, N: NodeTypes> TryIntoHistoricalStateProvider for Databa
             });
         }
 
-        // Only use the LatestStateProvider fast path when there is no pipeline gap.
+        // Only use the LatestStateProvider fast path when the latest state is this block's state.
         // During pipeline sync the Execution stage may have advanced PlainState beyond the
         // Finish checkpoint, so LatestStateProvider would return data from a future block.
         let pipeline_consistency = self.build_pipeline_consistency()?;
-        if block_number == best_block &&
-            pipeline_consistency.account_inconsistency().is_none() &&
-            pipeline_consistency.storage_inconsistency().is_none()
-        {
+        if block_number == best_block && pipeline_consistency.is_latest_state_at(block_number) {
             return Ok(Box::new(LatestStateProvider::new(self)))
         }
 

@@ -1,6 +1,6 @@
 use crate::stages::MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD;
 use alloy_consensus::BlockHeader;
-use alloy_primitives::BlockNumber;
+use alloy_primitives::{Address, BlockNumber, B256};
 use num_traits::Zero;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_config::config::ExecutionConfig;
@@ -14,10 +14,11 @@ use reth_primitives_traits::{format_gas_throughput, BlockBody, NodePrimitives};
 use reth_provider::{
     providers::{StaticFileProvider, StaticFileWriter},
     BlockHashReader, BlockReader, DBProvider, EitherWriter, ExecutionOutcome, HeaderProvider,
-    LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateWriteConfig, StateWriter,
+    LatestStateProviderRef, OriginalValuesKnown, ProviderError, RocksDBProviderFactory,
+    StageCheckpointReader, StageCheckpointWriter, StateWriteConfig, StateWriter,
     StaticFileProviderFactory, StatsReader, StoragePath, StorageSettingsCache, TransactionVariant,
 };
-use reth_revm::database::StateProviderDatabase;
+use reth_revm::{database::StateProviderDatabase, db::states::reverts::Reverts};
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
     ExecutionCheckpoint, ExecutionStageThresholds, Stage, StageCheckpoint, StageError, StageId,
@@ -61,6 +62,10 @@ mod slot_preimages;
 /// - [`tables::Bytecodes`]
 /// - [`tables::AccountChangeSets`]
 /// - [`tables::StorageChangeSets`]
+///
+/// With storage v2, once the history index has caught up with execution, it also updates
+/// [`tables::AccountsHistory`] and [`tables::StoragesHistory`] and the checkpoints of their index
+/// stages, so the index never lags behind the state.
 ///
 /// For unwinds we are accessing:
 /// - [`tables::BlockBodyIndices`] get tx index to know what needs to be unwinded
@@ -275,6 +280,9 @@ where
         + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
         + StorageSettingsCache
         + StoragePath
+        + StageCheckpointReader
+        + StageCheckpointWriter
+        + RocksDBProviderFactory
         + ChainSpecProvider<ChainSpec: EthereumHardforks>,
 {
     /// Return the id of the stage
@@ -497,6 +505,16 @@ where
         if provider.cached_storage_settings().use_hashed_state() {
             let hashed_state = state.hash_state_slow::<KeccakKeyHasher>();
             provider.write_hashed_state(&hashed_state.into_sorted())?;
+        }
+
+        // Without this the index stages only cover these blocks at the end of the run, and until
+        // then historical reads have to scan their changesets block by block.
+        if provider.cached_storage_settings().storage_v2 {
+            index_history_in_lockstep(
+                provider,
+                start_block..=stage_progress,
+                &state.bundle.reverts,
+            )?;
         }
 
         let db_write_duration = time.elapsed();
@@ -734,6 +752,80 @@ where
     }
 }
 
+/// Writes the history index for an executed batch in the same commit, as the live engine does for
+/// every block it persists, and advances the history index stages' checkpoints with it.
+///
+/// Only index stages that are caught up with Execution are kept in lockstep. Stages that are
+/// behind, and initial sync from genesis, are left to the index stages, which build the index in
+/// bulk at the end of the run.
+fn index_history_in_lockstep<Provider>(
+    provider: &Provider,
+    blocks: RangeInclusive<BlockNumber>,
+    reverts: &Reverts,
+) -> Result<(), StageError>
+where
+    Provider: StageCheckpointReader + StageCheckpointWriter + RocksDBProviderFactory,
+{
+    // Execution's checkpoint before this batch; zero means initial sync.
+    let execution_checkpoint = blocks.start().saturating_sub(1);
+    let in_lockstep = |id| -> Result<bool, StageError> {
+        Ok(execution_checkpoint > 0 &&
+            provider
+                .get_stage_checkpoint(id)?
+                .is_some_and(|checkpoint| checkpoint.block_number == execution_checkpoint))
+    };
+    let index_accounts = in_lockstep(StageId::IndexAccountHistory)?;
+    let index_storages = in_lockstep(StageId::IndexStorageHistory)?;
+    if !index_accounts && !index_storages {
+        return Ok(())
+    }
+
+    // Plain reverts hold exactly the entries the changesets are written from, so the index
+    // matches the changesets.
+    let reverts = reverts.to_plain_state_reverts();
+    // A single batch committed with the provider, after the static files that hold these blocks'
+    // changesets. An auto-committing batch could persist index entries before their changesets;
+    // the startup consistency check removes stray entries by walking changesets, so after a crash
+    // those would stay, and re-executing the blocks would append them a second time.
+    provider.with_rocksdb_batch(|mut batch| {
+        if index_accounts {
+            let mut account_history = BTreeMap::<Address, Vec<BlockNumber>>::new();
+            for (block, accounts) in blocks.clone().zip(&reverts.accounts) {
+                for (address, _) in accounts {
+                    account_history.entry(*address).or_default().push(block);
+                }
+            }
+            for (address, indices) in account_history {
+                batch.append_account_history_shard(address, indices)?;
+            }
+        }
+        if index_storages {
+            let mut storage_history = BTreeMap::<(Address, B256), Vec<BlockNumber>>::new();
+            for (block, storages) in blocks.clone().zip(&reverts.storage) {
+                for revert in storages {
+                    for (slot, _) in &revert.storage_revert {
+                        let key = B256::new(slot.to_be_bytes());
+                        storage_history.entry((revert.address, key)).or_default().push(block);
+                    }
+                }
+            }
+            for ((address, key), indices) in storage_history {
+                batch.append_storage_history_shard(address, key, indices)?;
+            }
+        }
+        Ok(((), Some(batch.into_inner())))
+    })?;
+
+    let checkpoint = StageCheckpoint::new(*blocks.end());
+    if index_accounts {
+        provider.save_stage_checkpoint(StageId::IndexAccountHistory, checkpoint)?;
+    }
+    if index_storages {
+        provider.save_stage_checkpoint(StageId::IndexStorageHistory, checkpoint)?;
+    }
+    Ok(())
+}
+
 fn reject_cancun_boundary_unwind<Provider>(
     provider: &Provider,
     checkpoint_block: u64,
@@ -875,7 +967,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{stages::MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD, test_utils::TestStageDB};
+    use crate::{
+        stages::{
+            IndexAccountHistoryStage, IndexStorageHistoryStage,
+            MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
+        },
+        test_utils::TestStageDB,
+    };
     use alloy_primitives::{address, hex_literal::hex, keccak256, Address, B256, U256};
     use alloy_rlp::Decodable;
     use assert_matches::assert_matches;
@@ -884,17 +982,22 @@ mod tests {
         models::{metadata::StorageSettings, AccountBeforeTx},
         transaction::{DbTx, DbTxMut},
     };
+    use reth_db_common::init::init_genesis_with_settings;
     use reth_ethereum_consensus::EthBeaconConsensus;
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::{Account, Block as _, Bytecode, SealedBlock, StorageEntry};
     use reth_provider::{
-        test_utils::{create_test_provider_factory, create_test_provider_factory_with_chain_spec},
-        AccountReader, BlockWriter, DatabaseProviderFactory, ReceiptProvider,
-        StaticFileProviderFactory,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+            MockNodeTypesWithDB,
+        },
+        AccountReader, BlockWriter, DatabaseProviderFactory, ProviderFactory, ReceiptProvider,
+        StaticFileProviderFactory, TryIntoHistoricalStateProvider,
     };
     use reth_prune::PruneModes;
     use reth_prune_types::{PruneMode, ReceiptsLogPruneConfig};
+    use reth_revm::{db::states::BundleState, state::AccountInfo};
     use reth_stages_api::StageUnitCheckpoint;
     use reth_testing_utils::generators;
     use std::collections::BTreeMap;
@@ -1589,5 +1692,254 @@ mod tests {
         stage
             .ensure_consistency(&provider, 1, None)
             .expect("ensure_consistency should succeed when receipts are intentionally skipped");
+    }
+
+    const ACCOUNT_A: Address = address!("0x00000000000000000000000000000000000000a1");
+    const ACCOUNT_B: Address = address!("0x00000000000000000000000000000000000000b2");
+
+    /// Reverts for two blocks: account A changes in both, its slot 2 in the second. Account B only
+    /// has slot 1 changed in the first block, then is deleted in the second.
+    fn two_block_reverts() -> Reverts {
+        let info = |nonce| AccountInfo { nonce, ..Default::default() };
+        BundleState::new(
+            [
+                (ACCOUNT_A, Some(info(0)), Some(info(2)), Default::default()),
+                (ACCOUNT_B, Some(info(0)), None, Default::default()),
+            ],
+            vec![
+                vec![
+                    (ACCOUNT_A, Some(Some(info(0))), vec![]),
+                    (ACCOUNT_B, None, vec![(U256::from(1), U256::ZERO)]),
+                ],
+                vec![
+                    (ACCOUNT_A, Some(Some(info(1))), vec![(U256::from(2), U256::ZERO)]),
+                    (ACCOUNT_B, Some(None), vec![]),
+                ],
+            ],
+            [],
+        )
+        .reverts
+    }
+
+    fn v2_factory_with_checkpoints(
+        checkpoints: &[(StageId, BlockNumber)],
+    ) -> ProviderFactory<MockNodeTypesWithDB> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let provider = factory.database_provider_rw().unwrap();
+        for (id, block) in checkpoints {
+            provider.save_stage_checkpoint(*id, StageCheckpoint::new(*block)).unwrap();
+        }
+        provider.commit().unwrap();
+        factory
+    }
+
+    fn checkpoint(factory: &ProviderFactory<MockNodeTypesWithDB>, id: StageId) -> BlockNumber {
+        factory
+            .provider()
+            .unwrap()
+            .get_stage_checkpoint(id)
+            .unwrap()
+            .unwrap_or_default()
+            .block_number
+    }
+
+    fn account_history(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        address: Address,
+    ) -> Vec<BlockNumber> {
+        let shards = factory.rocksdb_provider().account_history_shards(address).unwrap();
+        shards.into_iter().flat_map(|(_, blocks)| blocks.iter().collect::<Vec<_>>()).collect()
+    }
+
+    fn storage_history(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        address: Address,
+        slot: u64,
+    ) -> Vec<BlockNumber> {
+        let key = B256::from(U256::from(slot));
+        let shards = factory.rocksdb_provider().storage_history_shards(address, key).unwrap();
+        shards.into_iter().flat_map(|(_, blocks)| blocks.iter().collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn lockstep_indexing_writes_batch_history() {
+        let factory = v2_factory_with_checkpoints(&[
+            (StageId::Execution, 10),
+            (StageId::IndexAccountHistory, 10),
+            (StageId::IndexStorageHistory, 10),
+        ]);
+
+        let provider = factory.database_provider_rw().unwrap();
+        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts()).unwrap();
+        provider.commit().unwrap();
+
+        assert_eq!(account_history(&factory, ACCOUNT_A), vec![11, 12]);
+        // B's account info only changes when it is deleted in block 12.
+        assert_eq!(account_history(&factory, ACCOUNT_B), vec![12]);
+        assert_eq!(storage_history(&factory, ACCOUNT_A, 2), vec![12]);
+        assert_eq!(storage_history(&factory, ACCOUNT_B, 1), vec![11]);
+        assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), 12);
+        assert_eq!(checkpoint(&factory, StageId::IndexStorageHistory), 12);
+    }
+
+    #[test]
+    fn lockstep_indexing_leaves_lagging_index_stage_alone() {
+        // Storage history was only indexed up to block 7, so blocks 8-10 still need the stage.
+        let factory = v2_factory_with_checkpoints(&[
+            (StageId::Execution, 10),
+            (StageId::IndexAccountHistory, 10),
+            (StageId::IndexStorageHistory, 7),
+        ]);
+
+        let provider = factory.database_provider_rw().unwrap();
+        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts()).unwrap();
+        provider.commit().unwrap();
+
+        assert_eq!(account_history(&factory, ACCOUNT_A), vec![11, 12]);
+        assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), 12);
+        assert_eq!(storage_history(&factory, ACCOUNT_A, 2), Vec::<BlockNumber>::new());
+        assert_eq!(checkpoint(&factory, StageId::IndexStorageHistory), 7);
+    }
+
+    #[test]
+    fn lockstep_indexing_leaves_initial_sync_to_index_stages() {
+        let factory = v2_factory_with_checkpoints(&[
+            (StageId::Execution, 0),
+            (StageId::IndexAccountHistory, 0),
+            (StageId::IndexStorageHistory, 0),
+        ]);
+
+        let provider = factory.database_provider_rw().unwrap();
+        index_history_in_lockstep(&provider, 1..=2, &two_block_reverts()).unwrap();
+        provider.commit().unwrap();
+
+        assert_eq!(account_history(&factory, ACCOUNT_A), Vec::<BlockNumber>::new());
+        assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), 0);
+        assert_eq!(checkpoint(&factory, StageId::IndexStorageHistory), 0);
+    }
+
+    const COINBASE: Address = address!("0x00000000000000000000000000000000000000c0");
+
+    /// v2 database with a pre-merge chain of empty blocks on an empty genesis. Every block pays
+    /// the 2 ETH block reward to `COINBASE`, so that account changes in each block.
+    fn v2_factory_with_empty_blocks(
+        count: u64,
+    ) -> (ProviderFactory<MockNodeTypesWithDB>, Arc<reth_chainspec::ChainSpec>) {
+        let chain_spec = Arc::new(
+            ChainSpecBuilder::default()
+                .chain(reth_chainspec::Chain::mainnet())
+                .genesis(Default::default())
+                .berlin_activated()
+                .build(),
+        );
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+        init_genesis_with_settings(&factory, StorageSettings::v2()).unwrap();
+
+        let provider = factory.provider_rw().unwrap();
+        let mut parent_hash = chain_spec.genesis_hash();
+        for number in 1..=count {
+            let header = alloy_consensus::Header {
+                parent_hash,
+                number,
+                timestamp: number,
+                beneficiary: COINBASE,
+                difficulty: U256::from(1),
+                gas_limit: 30_000_000,
+                ommers_hash: alloy_consensus::EMPTY_OMMER_ROOT_HASH,
+                transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
+                receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
+                ..Default::default()
+            };
+            let block = SealedBlock::seal_slow(Block { header, body: Default::default() });
+            parent_hash = block.hash();
+            provider.insert_block(&block.try_recover().unwrap()).unwrap();
+        }
+        // Inserting blocks moves every stage checkpoint to the new tip; nothing has run yet.
+        for id in [
+            StageId::Execution,
+            StageId::IndexStorageHistory,
+            StageId::IndexAccountHistory,
+            StageId::Finish,
+        ] {
+            provider.save_stage_checkpoint(id, StageCheckpoint::new(0)).unwrap();
+        }
+        provider.commit().unwrap();
+        (factory, chain_spec)
+    }
+
+    fn execute_to(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        chain_spec: &Arc<reth_chainspec::ChainSpec>,
+        target: BlockNumber,
+    ) {
+        let mut stage = ExecutionStage::new(
+            EthEvmConfig::new(chain_spec.clone()),
+            Arc::new(EthBeaconConsensus::new(chain_spec.clone())),
+            ExecutionStageThresholds::default(),
+            MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
+            ExExManagerHandle::empty(),
+        );
+        let provider = factory.database_provider_rw().unwrap();
+        let checkpoint = provider.get_stage_checkpoint(StageId::Execution).unwrap();
+        let output =
+            stage.execute(&provider, ExecInput { target: Some(target), checkpoint }).unwrap();
+        assert!(output.done);
+        provider.save_stage_checkpoint(StageId::Execution, output.checkpoint).unwrap();
+        provider.commit().unwrap();
+    }
+
+    fn run_index_stages_to(factory: &ProviderFactory<MockNodeTypesWithDB>, target: BlockNumber) {
+        let provider = factory.database_provider_rw().unwrap();
+        for (id, output) in [
+            (StageId::IndexStorageHistory, {
+                let checkpoint =
+                    provider.get_stage_checkpoint(StageId::IndexStorageHistory).unwrap();
+                IndexStorageHistoryStage::default()
+                    .execute(&provider, ExecInput { target: Some(target), checkpoint })
+                    .unwrap()
+            }),
+            (StageId::IndexAccountHistory, {
+                let checkpoint =
+                    provider.get_stage_checkpoint(StageId::IndexAccountHistory).unwrap();
+                IndexAccountHistoryStage::default()
+                    .execute(&provider, ExecInput { target: Some(target), checkpoint })
+                    .unwrap()
+            }),
+        ] {
+            provider.save_stage_checkpoint(id, output.checkpoint).unwrap();
+        }
+        provider.commit().unwrap();
+    }
+
+    #[test]
+    fn execution_indexes_history_in_lockstep_after_initial_sync() {
+        let (factory, chain_spec) = v2_factory_with_empty_blocks(2);
+
+        // Initial sync: the index stages build the index in bulk after Execution.
+        execute_to(&factory, &chain_spec, 1);
+        assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), 0);
+        assert_eq!(account_history(&factory, COINBASE), Vec::<BlockNumber>::new());
+        run_index_stages_to(&factory, 1);
+        assert_eq!(account_history(&factory, COINBASE), vec![1]);
+
+        // Next run: Execution indexes block 2 itself, so the index stages have nothing left.
+        execute_to(&factory, &chain_spec, 2);
+        assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), 2);
+        assert_eq!(checkpoint(&factory, StageId::IndexStorageHistory), 2);
+        assert_eq!(account_history(&factory, COINBASE), vec![1, 2]);
+        run_index_stages_to(&factory, 2);
+        assert_eq!(account_history(&factory, COINBASE), vec![1, 2]);
+
+        // While Finish still reports block 1, its state comes from the index of block 2.
+        let provider = factory.database_provider_rw().unwrap();
+        provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1)).unwrap();
+        provider.commit().unwrap();
+        let state = factory.provider().unwrap().try_into_history_at_block(1).unwrap();
+        let reward = U256::from(2_000_000_000_000_000_000u128);
+        assert_eq!(
+            state.basic_account(&COINBASE).unwrap().map(|account| account.balance),
+            Some(reward)
+        );
     }
 }
