@@ -19,6 +19,7 @@ use reth_nippy_jar::NippyJar;
 use reth_static_file_types::{ChangesetOffsetReader, SegmentHeader, StaticFileSegment};
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use std::{io, ops::Deref, sync::Arc};
+use tracing::warn;
 
 /// Alias type for each specific `NippyJar`.
 type LoadedJarRef<'a> =
@@ -36,6 +37,22 @@ impl LoadedJar {
     fn new(jar: NippyJar<SegmentHeader>) -> ProviderResult<Self> {
         match jar.open_data_reader() {
             Ok(data_reader) => {
+                // History lookups binary-search one block's rows in a changeset file, so they
+                // fault on scattered pages. With default readahead each miss reads the device's
+                // whole window (4 MiB on md RAID6 with 512 KiB chunks) to return a few bytes,
+                // flooding the page cache. In-order readers prefetch with
+                // `StaticFileJarProvider::prefetch_rows` instead.
+                if jar.user_header().segment().is_change_based() &&
+                    let Err(err) = data_reader.advise_random()
+                {
+                    warn!(
+                        target: "providers::static_file",
+                        path = ?jar.data_path(),
+                        %err,
+                        "Failed to turn off readahead for changeset static file"
+                    );
+                }
+
                 let mmap_handle = Arc::new(data_reader);
 
                 let csoff_reader = if jar.user_header().segment().is_change_based() {
@@ -1122,6 +1139,90 @@ mod tests {
             for (i, offset) in offsets.iter().enumerate() {
                 assert_eq!(offset.num_changes(), 5, "Block {} should have 5 changes", i);
             }
+        }
+    }
+
+    /// Returns the `VmFlags` of each mapping of `path` in this process.
+    #[cfg(target_os = "linux")]
+    fn mapping_flags(path: &Path) -> Vec<String> {
+        let path = fs::canonicalize(path).unwrap();
+        let path = path.to_str().unwrap();
+        let mut flags = Vec::new();
+        let mut in_mapping = false;
+        for line in fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+            let mut fields = line.split_whitespace();
+            let first = fields.next().unwrap_or_default();
+            if first == "VmFlags:" {
+                if in_mapping {
+                    flags.push(fields.collect::<Vec<_>>().join(" "));
+                }
+                in_mapping = false;
+            } else if first.contains('-') &&
+                first.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+            {
+                in_mapping = fields.nth(4) == Some(path);
+            }
+        }
+        flags
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_changeset_files_are_mapped_for_random_reads() {
+        let (static_dir, _) = create_test_static_files_dir();
+        let sf_rw = StaticFileProvider::<EthPrimitives>::read_write(&static_dir)
+            .expect("Failed to create static file provider");
+
+        let changeset = |block_num: u64| {
+            (0..5u8)
+                .map(|i| {
+                    let mut address = Address::ZERO;
+                    address.0[0] = block_num as u8;
+                    address.0[1] = i;
+                    StorageBeforeTx {
+                        address,
+                        key: B256::with_last_byte(i),
+                        value: U256::from(block_num * 1000 + i as u64),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        {
+            let mut writer = sf_rw.latest_writer(StaticFileSegment::StorageChangeSets).unwrap();
+            for block_num in 0..10 {
+                writer.append_storage_changeset(changeset(block_num), block_num).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        // Whole-block reads prefetch their rows and still return every entry.
+        for block_num in 0..10 {
+            let read = sf_rw
+                .storage_changeset(block_num)
+                .unwrap()
+                .into_iter()
+                .map(|(block_address, entry)| {
+                    (block_address.block_number(), block_address.address(), entry.key, entry.value)
+                })
+                .collect::<Vec<_>>();
+            let expected = changeset(block_num)
+                .into_iter()
+                .map(|change| (block_num, change.address, change.key, change.value))
+                .collect::<Vec<_>>();
+            assert_eq!(read, expected, "block {block_num}");
+        }
+
+        let provider = sf_rw
+            .get_segment_provider_for_block(StaticFileSegment::StorageChangeSets, 0, None)
+            .unwrap();
+        for path in [provider.data_path().to_path_buf(), provider.data_path().with_extension("off")]
+        {
+            let flags = mapping_flags(&path);
+            assert!(!flags.is_empty(), "{path:?} is not mapped");
+            assert!(
+                flags.iter().all(|f| f.split(' ').any(|flag| flag == "rr")),
+                "{path:?} is mapped with readahead: {flags:?}"
+            );
         }
     }
 

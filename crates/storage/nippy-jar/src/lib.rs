@@ -438,6 +438,62 @@ impl DataReader {
     pub fn offsets_size(&self) -> usize {
         self.offset_mmap.len()
     }
+
+    /// Marks the data and offsets maps as read at random positions.
+    ///
+    /// Otherwise a fault on an uncached page makes the kernel read the device's whole readahead
+    /// window around it, which is several MiB on RAID arrays (md RAID5/6 uses two full stripes).
+    /// Lookups that land on scattered rows use almost none of it. Callers that then scan a range
+    /// in order should prefetch it with [`Self::prefetch_values`].
+    pub fn advise_random(&self) -> Result<(), NippyJarError> {
+        #[cfg(unix)]
+        for mmap in [&self.data_mmap, &self.offset_mmap] {
+            if !mmap.is_empty() {
+                mmap.advise(memmap2::Advice::Random)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the kernel to start reading the data and offsets of `values`, where a value's index
+    /// is `row * columns + column`. The range is clamped to the file.
+    pub fn prefetch_values(&self, values: Range<usize>) -> Result<(), NippyJarError> {
+        #[cfg(unix)]
+        {
+            let offset_size = self.offset_size as usize;
+            let total_values = self.offset_mmap.len().saturating_sub(1) / offset_size;
+            let end = values.end.min(total_values);
+            if values.start >= end {
+                return Ok(())
+            }
+
+            // The offsets of the values, plus the next value's offset, which ends the last one.
+            let offsets_start = 1 + values.start * offset_size;
+            let offsets_end = (1 + (end + 1) * offset_size).min(self.offset_mmap.len());
+            self.offset_mmap.advise_range(
+                memmap2::Advice::WillNeed,
+                offsets_start,
+                offsets_end - offsets_start,
+            )?;
+
+            let data_start = self.offset(values.start)? as usize;
+            let data_end = if end < total_values {
+                (self.offset(end)? as usize).min(self.data_mmap.len())
+            } else {
+                self.data_mmap.len()
+            };
+            if data_start < data_end {
+                self.data_mmap.advise_range(
+                    memmap2::Advice::WillNeed,
+                    data_start,
+                    data_end - data_start,
+                )?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = values;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -609,6 +665,67 @@ mod tests {
         } else {
             panic!("Expected Lz4 compressor")
         }
+    }
+
+    /// Returns the `VmFlags` of each mapping of `path` in this process.
+    #[cfg(target_os = "linux")]
+    fn mapping_flags(path: &Path) -> Vec<String> {
+        let path = std::fs::canonicalize(path).unwrap();
+        let path = path.to_str().unwrap();
+        let mut flags = Vec::new();
+        let mut in_mapping = false;
+        for line in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+            let mut fields = line.split_whitespace();
+            let first = fields.next().unwrap_or_default();
+            if first == "VmFlags:" {
+                if in_mapping {
+                    flags.push(fields.collect::<Vec<_>>().join(" "));
+                }
+                in_mapping = false;
+            } else if first.contains('-') &&
+                first.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+            {
+                in_mapping = fields.nth(4) == Some(path);
+            }
+        }
+        flags
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_advise_random_and_prefetch() {
+        let (col1, col2) = test_data(None);
+        let num_rows = col1.len() as u64;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        NippyJar::new_without_header(2, file_path.path())
+            .with_lz4()
+            .freeze(vec![clone_with_result(&col1), clone_with_result(&col2)], num_rows)
+            .unwrap();
+        let jar = NippyJar::load_without_header(file_path.path()).unwrap();
+        let reader = std::sync::Arc::new(jar.open_data_reader().unwrap());
+
+        let paths = [jar.data_path().to_path_buf(), jar.offsets_path()];
+        let is_random = |path: &Path| {
+            let flags = mapping_flags(path);
+            assert!(!flags.is_empty(), "{path:?} is not mapped");
+            flags.iter().all(|f| f.split(' ').any(|flag| flag == "rr"))
+        };
+        assert!(paths.iter().all(|path| !is_random(path)));
+        reader.advise_random().unwrap();
+        assert!(paths.iter().all(|path| is_random(path)));
+
+        // Any range is accepted, including empty ones and ones past the end of the file.
+        for values in [0..usize::MAX, 10..20, 199..200, 150..400, 500..1000, 5..5] {
+            reader.prefetch_values(values).unwrap();
+        }
+
+        let mut cursor = NippyJarCursor::with_reader(&jar, reader).unwrap();
+        let mut row_index = 0;
+        while let Some(row) = cursor.next_row().unwrap() {
+            assert_eq!((row[0], row[1]), (col1[row_index].as_slice(), col2[row_index].as_slice()));
+            row_index += 1;
+        }
+        assert_eq!(row_index, col1.len());
     }
 
     #[test]
