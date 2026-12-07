@@ -22,9 +22,10 @@ use reth_storage_api::range_size_hint;
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use std::{
     fmt::Debug,
-    ops::{Deref, RangeBounds, RangeInclusive},
+    ops::{Deref, Range, RangeBounds, RangeInclusive},
     sync::Arc,
 };
+use tracing::trace;
 /// Provider over a specific `NippyJar` and range.
 #[derive(Debug)]
 pub struct StaticFileJarProvider<'a, N> {
@@ -90,6 +91,19 @@ impl<'a, N: NodePrimitives> StaticFileJarProvider<'a, N> {
     /// Returns the total size of the data and offsets files (from the in-memory mmap).
     pub fn size(&self) -> usize {
         self.jar.value().size()
+    }
+
+    /// Starts reading `rows` from disk ahead of an in-order scan of them.
+    ///
+    /// Changeset files are opened with readahead off, so without this an in-order scan faults in
+    /// one page at a time. A failed prefetch only loses the speedup, so it is not an error.
+    pub fn prefetch_rows(&self, rows: Range<u64>) {
+        let loaded = self.jar.value();
+        let columns = loaded.columns() as u64;
+        let values = (rows.start * columns) as usize..(rows.end * columns) as usize;
+        if let Err(err) = loaded.mmap_handle.prefetch_values(values) {
+            trace!(target: "providers::static_file", ?rows, %err, "Failed to prefetch static file rows");
+        }
     }
 
     /// Reads a changeset offset from the sidecar file for a given block.

@@ -2342,6 +2342,7 @@ impl<N: NodePrimitives> ChangeSetReader for StaticFileProvider<N> {
         };
 
         if let Some(offset) = provider.read_changeset_offset(block_number)? {
+            provider.prefetch_rows(offset.changeset_range());
             let mut cursor = provider.cursor()?;
             let mut changeset = Vec::with_capacity(offset.num_changes() as usize);
 
@@ -2446,6 +2447,7 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
         };
 
         if let Some(offset) = provider.read_changeset_offset(block_number)? {
+            provider.prefetch_rows(offset.changeset_range());
             let mut cursor = provider.cursor()?;
             let mut changeset = Vec::with_capacity(offset.num_changes() as usize);
 
