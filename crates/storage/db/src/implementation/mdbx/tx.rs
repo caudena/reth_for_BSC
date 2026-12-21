@@ -6,10 +6,13 @@ use crate::{
     DatabaseError,
 };
 use reth_db_api::{
+    cursor::{DbCursorRO, DbDupCursorRO},
     table::{Compress, DupSort, Encode, IntoVec, Table, TableImporter},
     transaction::{DbTx, DbTxMut},
 };
-use reth_libmdbx::{ffi::MDBX_dbi, CommitLatency, Transaction, TransactionKind, WriteFlags, RW};
+use reth_libmdbx::{
+    ffi::MDBX_dbi, CommitLatency, Transaction, TransactionKind, WriteFlags, RO, RW,
+};
 use reth_storage_errors::db::{DatabaseWriteError, DatabaseWriteOperation};
 use reth_tracing::tracing::{debug, instrument, trace, warn};
 use std::{
@@ -17,7 +20,7 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -25,6 +28,9 @@ use std::{
 
 /// Duration after which we emit the log about long-lived database transactions.
 const LONG_TRANSACTION_DURATION: Duration = Duration::from_secs(60);
+
+/// Number of consecutive keys a prefetch thread takes at a time.
+const PREFETCH_BATCH_SIZE: usize = 256;
 
 /// Wrapper for the libmdbx transaction.
 #[derive(Debug)]
@@ -102,6 +108,68 @@ impl<K: TransactionKind> Tx<K> {
             inner,
             self.metrics_handler.as_ref().map(|h| h.env_metrics.table_operation_metrics(T::NAME)),
         ))
+    }
+
+    /// Runs `seek` for every item on up to `threads` threads, each with its own read-only
+    /// transaction and cursor over table `T`.
+    ///
+    /// A page fault blocks only the thread that hit it, so the disk serves as many reads at once
+    /// as there are threads. Threads take consecutive batches, which keeps neighbouring keys of
+    /// sorted input on the same thread.
+    fn prefetch_with<T, I>(
+        &self,
+        items: &[I],
+        threads: usize,
+        seek: impl Fn(&mut Cursor<RO, T>, &I) -> Result<(), DatabaseError> + Sync,
+    ) -> Result<(), DatabaseError>
+    where
+        T: Table,
+        I: Sync,
+    {
+        let threads = threads.min(items.len().div_ceil(PREFETCH_BATCH_SIZE));
+        if threads == 0 {
+            return Ok(())
+        }
+
+        let env = self.inner.env();
+        let dbis = &self.dbis;
+        let next_batch = AtomicUsize::new(0);
+        let worker = || -> Result<(), DatabaseError> {
+            let inner = env.begin_ro_txn().map_err(|e| DatabaseError::InitTx(e.into()))?;
+            let tx = Tx::<RO>::new(inner, dbis.clone(), None)
+                .map_err(|e| DatabaseError::InitTx(e.into()))?;
+            let mut cursor = tx.new_cursor::<T>()?;
+            loop {
+                let start = next_batch.fetch_add(PREFETCH_BATCH_SIZE, Ordering::Relaxed);
+                let Some(batch) =
+                    items.get(start..items.len().min(start.saturating_add(PREFETCH_BATCH_SIZE)))
+                else {
+                    return Ok(())
+                };
+                for item in batch {
+                    seek(&mut cursor, item)?;
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            let handles = (0..threads)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .name("db-prefetch".to_string())
+                        .spawn_scoped(scope, worker)
+                        .map_err(|e| DatabaseError::Other(e.to_string()))
+                })
+                .collect::<Vec<_>>();
+            let mut result = Ok(());
+            for handle in handles {
+                let outcome = handle.and_then(|handle| {
+                    handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                });
+                result = result.and(outcome);
+            }
+            result
+        })
     }
 
     /// If `self.metrics_handler == Some(_)`, measure the time it takes to execute the closure and
@@ -346,6 +414,20 @@ impl<K: TransactionKind> DbTx for Tx<K> {
 
         self.inner.disable_timeout();
     }
+
+    fn prefetch<T: Table>(&self, keys: &[T::Key], threads: usize) -> Result<(), DatabaseError> {
+        self.prefetch_with::<T, _>(keys, threads, |cursor, key| cursor.seek(key.clone()).map(drop))
+    }
+
+    fn prefetch_dup<T: DupSort>(
+        &self,
+        keys: &[(T::Key, T::SubKey)],
+        threads: usize,
+    ) -> Result<(), DatabaseError> {
+        self.prefetch_with::<T, _>(keys, threads, |cursor, (key, subkey)| {
+            cursor.seek_by_key_subkey(key.clone(), subkey.clone()).map(drop)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -443,12 +525,78 @@ impl DbTxMut for Tx<RW> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{mdbx::DatabaseArguments, tables, DatabaseEnv, DatabaseEnvKind};
-    use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};
+    use crate::{
+        mdbx::DatabaseArguments, tables, test_utils::create_test_rw_db, DatabaseEnv,
+        DatabaseEnvKind,
+    };
+    use alloy_primitives::{B256, U256};
+    use reth_db_api::{
+        cursor::DbCursorRO,
+        database::Database,
+        models::ClientVersion,
+        transaction::{DbTx, DbTxMut},
+    };
     use reth_libmdbx::MaxReadTransactionDuration;
+    use reth_primitives_traits::StorageEntry;
     use reth_storage_errors::db::DatabaseError;
-    use std::{sync::atomic::Ordering, thread::sleep, time::Duration};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread::sleep,
+        time::Duration,
+    };
     use tempfile::tempdir;
+
+    #[test]
+    fn prefetch_seeks_every_key_once_on_committed_state() {
+        const KEYS: u64 = 10_000;
+
+        let db = create_test_rw_db();
+        let tx = db.tx_mut().unwrap();
+        for key in (0..KEYS).step_by(2) {
+            DbTxMut::put::<tables::CanonicalHeaders>(&tx, key, B256::with_last_byte(1)).unwrap();
+        }
+        tx.commit().unwrap();
+
+        // Not committed, so the parallel readers must not see it.
+        let tx = db.tx_mut().unwrap();
+        DbTxMut::put::<tables::CanonicalHeaders>(&tx, 1, B256::ZERO).unwrap();
+
+        let keys = (0..KEYS).collect::<Vec<_>>();
+        let seeks = keys.iter().map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+        tx.prefetch_with::<tables::CanonicalHeaders, _>(&keys, 8, |cursor, key| {
+            let next_committed = key + key % 2;
+            assert_eq!(
+                cursor.seek(*key)?.map(|(found, _)| found),
+                (next_committed < KEYS).then_some(next_committed)
+            );
+            seeks[*key as usize].fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert!(seeks.iter().all(|seeks| seeks.load(Ordering::Relaxed) == 1));
+
+        tx.prefetch::<tables::CanonicalHeaders>(&keys, 8).unwrap();
+        tx.prefetch::<tables::CanonicalHeaders>(&keys, 0).unwrap();
+        tx.prefetch::<tables::CanonicalHeaders>(&[], 8).unwrap();
+    }
+
+    #[test]
+    fn prefetch_dup_accepts_present_and_missing_keys() {
+        let db = create_test_rw_db();
+        let tx = db.tx_mut().unwrap();
+        let address = B256::with_last_byte(1);
+        for slot in 1..=100u8 {
+            let entry = StorageEntry { key: B256::with_last_byte(slot), value: U256::from(slot) };
+            DbTxMut::put::<tables::HashedStorages>(&tx, address, entry).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let tx = db.tx().unwrap();
+        let mut keys =
+            (0..=101u8).map(|slot| (address, B256::with_last_byte(slot))).collect::<Vec<_>>();
+        keys.push((B256::with_last_byte(2), B256::ZERO));
+        tx.prefetch_dup::<tables::HashedStorages>(&keys, 8).unwrap();
+    }
 
     #[test]
     fn long_read_transaction_safety_disabled() {

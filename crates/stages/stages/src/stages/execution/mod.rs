@@ -6,7 +6,7 @@ use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_config::config::ExecutionConfig;
 use reth_consensus::FullConsensus;
 use reth_db::{static_file::HeaderMask, tables};
-use reth_db_api::DatabaseError;
+use reth_db_api::{transaction::DbTx, DatabaseError};
 use reth_evm::{execute::Executor, metrics::ExecutorMetrics, ConfigureEvm};
 use reth_execution_types::Chain;
 use reth_exex::{ExExManagerHandle, ExExNotification, ExExNotificationSource};
@@ -25,11 +25,11 @@ use reth_stages_api::{
     UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use reth_trie_common::{HashedPostState, KeccakKeyHasher};
+use reth_trie_common::{HashedPostState, HashedPostStateSorted, KeccakKeyHasher};
 use rust_eth_triedb::{get_global_triedb, triedb_manager::is_triedb_active};
 use std::{
     cmp::{max, Ordering},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ops::RangeInclusive,
     sync::Arc,
     task::{ready, Context, Poll},
@@ -39,7 +39,14 @@ use tracing::*;
 
 use super::missing_static_data_error;
 
+mod prewarm;
 mod slot_preimages;
+
+pub use prewarm::ExecutionPrewarm;
+use prewarm::PrewarmQueue;
+
+/// The default number of threads the execution stage reads with, when it saves a batch.
+pub const EXECUTION_STAGE_DEFAULT_PREFETCH_THREADS: usize = 32;
 
 /// The execution stage executes all transactions and
 /// update history indexes.
@@ -101,6 +108,12 @@ where
     exex_manager_handle: ExExManagerHandle<E::Primitives>,
     /// Executor metrics.
     metrics: ExecutorMetrics,
+    /// Number of threads that read the database pages a batch is saved to, and the history
+    /// shards it is appended to, before they are written. Zero leaves all reads to the writes
+    /// themselves, which do them one at a time.
+    prefetch_threads: usize,
+    /// Executes upcoming blocks on other threads, to load the state they read into memory.
+    prewarm: Option<ExecutionPrewarm>,
 }
 
 impl<E> ExecutionStage<E>
@@ -124,7 +137,23 @@ where
             post_unwind_commit_input: None,
             exex_manager_handle,
             metrics: ExecutorMetrics::default(),
+            prefetch_threads: EXECUTION_STAGE_DEFAULT_PREFETCH_THREADS,
+            prewarm: None,
         }
+    }
+
+    /// Sets the number of threads the stage reads with when it saves a batch. Zero turns the
+    /// parallel reads off.
+    pub const fn with_prefetch_threads(mut self, threads: usize) -> Self {
+        self.prefetch_threads = threads;
+        self
+    }
+
+    /// Makes the stage execute upcoming blocks on other threads ahead of time, to load the state
+    /// they read into memory.
+    pub fn with_prewarm(mut self, prewarm: ExecutionPrewarm) -> Self {
+        self.prewarm = Some(prewarm);
+        self
     }
 
     /// Create an execution stage with the provided executor.
@@ -157,6 +186,7 @@ where
             external_clean_threshold,
             ExExManagerHandle::empty(),
         )
+        .with_prefetch_threads(config.prefetch_threads)
     }
 
     /// Returns whether we can perform pruning of [`tables::AccountChangeSets`] and
@@ -341,76 +371,122 @@ where
 
         let mut blocks = Vec::new();
         let mut results = Vec::new();
-        for block_number in start_block..=max_block {
-            // Fetch the block
-            let fetch_block_start = Instant::now();
 
-            // we need the block's transactions but we don't need the transaction hashes
-            let block = provider
-                .recovered_block(block_number.into(), TransactionVariant::NoHash)?
-                .ok_or_else(|| ProviderError::HeaderNotFound(block_number.into()))?;
-
-            fetch_block_duration += fetch_block_start.elapsed();
-
-            cumulative_gas += block.header().gas_used();
-
-            // Configure the executor to use the current state.
-            trace!(target: "sync::stages::execution", number = block_number, txs = block.body().transactions().len(), "Executing block");
-
-            // Execute the block
-            let execute_start = Instant::now();
-
-            let result = self.metrics.metered_one(&block, |input| {
-                executor.execute_one(input).map_err(|error| StageError::Block {
-                    block: Box::new(block.block_with_parent()),
-                    error: BlockErrorKind::Execution(error),
-                })
-            })?;
-
-            if let Err(err) = self.consensus.validate_block_post_execution(&block, &result, None) {
-                return Err(StageError::Block {
-                    block: Box::new(block.block_with_parent()),
-                    error: BlockErrorKind::Validation(err),
-                })
-            }
-            results.push(result);
-
-            execution_duration += execute_start.elapsed();
-
-            // Log execution throughput
-            if last_log_instant.elapsed() >= log_duration {
-                info!(
-                    target: "sync::stages::execution",
-                    start = last_block,
-                    end = block_number,
-                    throughput = format_gas_throughput(cumulative_gas - last_cumulative_gas, execution_duration - last_execution_duration),
-                    "Executed block range"
-                );
-
-                last_block = block_number + 1;
-                last_execution_duration = execution_duration;
-                last_cumulative_gas = cumulative_gas;
-                last_log_instant = Instant::now();
+        let prewarm = self.prewarm.as_ref().filter(|prewarm| prewarm.threads() > 0);
+        let evm_config = &self.evm_config;
+        let (prewarm_blocks, prewarm_queue) = PrewarmQueue::new();
+        std::thread::scope(|scope| -> Result<(), StageError> {
+            // Dropped when the batch is over, however it ends, which ends the prewarm threads.
+            let prewarm_blocks = prewarm_queue.sender(prewarm_blocks);
+            // How many blocks ahead of the one being executed blocks are read, for the prewarm
+            // threads to have them early. Without a thread to take them, none.
+            let mut lookahead = 0;
+            if let Some(prewarm) = prewarm {
+                for _ in 0..prewarm.threads() {
+                    let spawned = std::thread::Builder::new()
+                        .name("exec-prewarm".to_string())
+                        .spawn_scoped(scope, || prewarm_queue.run(evm_config, prewarm));
+                    match spawned {
+                        Ok(_) => lookahead = prewarm.lookahead(),
+                        Err(err) => {
+                            warn!(target: "sync::stages::execution", %err, "Failed to start a prewarm thread");
+                            break
+                        }
+                    }
+                }
             }
 
-            stage_progress = block_number;
-            stage_checkpoint.progress.processed += block.header().gas_used();
+            let mut fetched = VecDeque::new();
+            let mut next_fetch = start_block;
+            for block_number in start_block..=max_block {
+                // Fetch the block
+                let fetch_block_start = Instant::now();
 
-            // If we have ExExes we need to save the block in memory for later
-            if self.exex_manager_handle.has_exexs() {
-                blocks.push(block);
+                let fetch_to = max_block.min(block_number.saturating_add(lookahead));
+                while next_fetch <= fetch_to {
+                    // we need the block's transactions but we don't need the transaction hashes
+                    let block = provider
+                        .recovered_block(next_fetch.into(), TransactionVariant::NoHash)?
+                        .ok_or_else(|| ProviderError::HeaderNotFound(next_fetch.into()))?;
+                    let block = Arc::new(block);
+                    if next_fetch > block_number {
+                        prewarm_blocks.send(&block);
+                    }
+                    fetched.push_back(block);
+                    next_fetch += 1;
+                }
+                let block = fetched
+                    .pop_front()
+                    .ok_or_else(|| ProviderError::HeaderNotFound(block_number.into()))?;
+                prewarm_blocks.executing(block_number);
+
+                fetch_block_duration += fetch_block_start.elapsed();
+
+                cumulative_gas += block.header().gas_used();
+
+                // Configure the executor to use the current state.
+                trace!(target: "sync::stages::execution", number = block_number, txs = block.body().transactions().len(), "Executing block");
+
+                // Execute the block
+                let execute_start = Instant::now();
+
+                let result = self.metrics.metered_one(&block, |input| {
+                    executor.execute_one(input).map_err(|error| StageError::Block {
+                        block: Box::new(block.block_with_parent()),
+                        error: BlockErrorKind::Execution(error),
+                    })
+                })?;
+
+                if let Err(err) =
+                    self.consensus.validate_block_post_execution(&block, &result, None)
+                {
+                    return Err(StageError::Block {
+                        block: Box::new(block.block_with_parent()),
+                        error: BlockErrorKind::Validation(err),
+                    })
+                }
+                results.push(result);
+
+                execution_duration += execute_start.elapsed();
+
+                // Log execution throughput
+                if last_log_instant.elapsed() >= log_duration {
+                    info!(
+                        target: "sync::stages::execution",
+                        start = last_block,
+                        end = block_number,
+                        throughput = format_gas_throughput(cumulative_gas - last_cumulative_gas, execution_duration - last_execution_duration),
+                        "Executed block range"
+                    );
+
+                    last_block = block_number + 1;
+                    last_execution_duration = execution_duration;
+                    last_cumulative_gas = cumulative_gas;
+                    last_log_instant = Instant::now();
+                }
+
+                stage_progress = block_number;
+                stage_checkpoint.progress.processed += block.header().gas_used();
+
+                // If we have ExExes we need to save the block in memory for later
+                if self.exex_manager_handle.has_exexs() {
+                    blocks.push(Arc::unwrap_or_clone(block));
+                }
+
+                // Check if we should commit now
+                if self.thresholds.is_end_of_batch(
+                    block_number - start_block,
+                    executor.size_hint() as u64,
+                    cumulative_gas,
+                    batch_start.elapsed(),
+                ) {
+                    break
+                }
             }
 
-            // Check if we should commit now
-            if self.thresholds.is_end_of_batch(
-                block_number - start_block,
-                executor.size_hint() as u64,
-                cumulative_gas,
-                batch_start.elapsed(),
-            ) {
-                break
-            }
-        }
+            Ok(())
+        })?;
+        let (prewarmed_blocks, prewarm_late_blocks) = prewarm_queue.stats();
 
         // prepare execution output for writing
         let time = Instant::now();
@@ -501,30 +577,53 @@ where
         // plain account/storage tables and only writes bytecodes and changesets. The hashed
         // state is then written separately below.
         provider.write_state(&state, OriginalValuesKnown::Yes, StateWriteConfig::default())?;
+        let state_write_duration = time.elapsed();
 
+        let mut hashed_state_prefetch_duration = Duration::default();
+        let hashed_state_started_at = Instant::now();
         if provider.cached_storage_settings().use_hashed_state() {
-            let hashed_state = state.hash_state_slow::<KeccakKeyHasher>();
-            provider.write_hashed_state(&hashed_state.into_sorted())?;
+            let hashed_state = state.hash_state_slow::<KeccakKeyHasher>().into_sorted();
+            if self.prefetch_threads > 0 {
+                // The write finds every value it replaces first, one after another, and most of
+                // the pages they are on have to come from the disk.
+                if let Err(err) =
+                    prefetch_hashed_state(provider.tx_ref(), &hashed_state, self.prefetch_threads)
+                {
+                    warn!(target: "sync::stages::execution", %err, "Failed to prefetch hashed state");
+                }
+                hashed_state_prefetch_duration = hashed_state_started_at.elapsed();
+            }
+            provider.write_hashed_state(&hashed_state)?;
         }
+        let hashed_state_write_duration =
+            hashed_state_started_at.elapsed() - hashed_state_prefetch_duration;
 
         // Without this the index stages only cover these blocks at the end of the run, and until
         // then historical reads have to scan their changesets block by block.
+        let history_index_started_at = Instant::now();
         if provider.cached_storage_settings().storage_v2 {
             index_history_in_lockstep(
                 provider,
                 start_block..=stage_progress,
                 &state.bundle.reverts,
+                self.prefetch_threads,
             )?;
         }
 
-        let db_write_duration = time.elapsed();
-        debug!(
+        info!(
             target: "sync::stages::execution",
+            start = start_block,
+            end = stage_progress,
             block_fetch = ?fetch_block_duration,
             execution = ?execution_duration,
             write_preparation = ?write_preparation_duration,
-            write = ?db_write_duration,
-            "Execution time"
+            state_write = ?state_write_duration,
+            hashed_state_prefetch = ?hashed_state_prefetch_duration,
+            hashed_state_write = ?hashed_state_write_duration,
+            history_index = ?history_index_started_at.elapsed(),
+            prewarmed_blocks,
+            prewarm_late_blocks,
+            "Executed batch"
         );
 
         if is_triedb_active() {
@@ -758,10 +857,13 @@ where
 /// Only index stages that are caught up with Execution are kept in lockstep. Stages that are
 /// behind, and initial sync from genesis, are left to the index stages, which build the index in
 /// bulk at the end of the run.
+///
+/// The existing shards of the changed accounts and slots are read on up to `threads` threads.
 fn index_history_in_lockstep<Provider>(
     provider: &Provider,
     blocks: RangeInclusive<BlockNumber>,
     reverts: &Reverts,
+    threads: usize,
 ) -> Result<(), StageError>
 where
     Provider: StageCheckpointReader + StageCheckpointWriter + RocksDBProviderFactory,
@@ -795,9 +897,7 @@ where
                     account_history.entry(*address).or_default().push(block);
                 }
             }
-            for (address, indices) in account_history {
-                batch.append_account_history_shard(address, indices)?;
-            }
+            batch.append_account_history_shards(account_history, threads)?;
         }
         if index_storages {
             let mut storage_history = BTreeMap::<(Address, B256), Vec<BlockNumber>>::new();
@@ -809,9 +909,7 @@ where
                     }
                 }
             }
-            for ((address, key), indices) in storage_history {
-                batch.append_storage_history_shard(address, key, indices)?;
-            }
+            batch.append_storage_history_shards(storage_history, threads)?;
         }
         Ok(((), Some(batch.into_inner())))
     })?;
@@ -824,6 +922,33 @@ where
         provider.save_stage_checkpoint(StageId::IndexStorageHistory, checkpoint)?;
     }
     Ok(())
+}
+
+/// Reads the pages of the hashed state tables that hold the entries `hashed_state` replaces into
+/// memory, on up to `threads` threads.
+fn prefetch_hashed_state<TX: DbTx>(
+    tx: &TX,
+    hashed_state: &HashedPostStateSorted,
+    threads: usize,
+) -> Result<(), DatabaseError> {
+    let accounts = hashed_state
+        .accounts()
+        .iter()
+        .map(|(hashed_address, _)| *hashed_address)
+        .collect::<Vec<_>>();
+    tx.prefetch::<tables::HashedAccounts>(&accounts, threads)?;
+
+    let slots = hashed_state
+        .account_storages()
+        .iter()
+        .flat_map(|(hashed_address, storage)| {
+            storage
+                .storage_slots_ref()
+                .iter()
+                .map(move |(hashed_slot, _)| (*hashed_address, *hashed_slot))
+        })
+        .collect::<Vec<_>>();
+    tx.prefetch_dup::<tables::HashedStorages>(&slots, threads)
 }
 
 fn reject_cancun_boundary_unwind<Provider>(
@@ -1000,7 +1125,7 @@ mod tests {
     use reth_revm::{db::states::BundleState, state::AccountInfo};
     use reth_stages_api::StageUnitCheckpoint;
     use reth_testing_utils::generators;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::atomic::AtomicBool};
 
     fn stage() -> ExecutionStage<EthEvmConfig> {
         let evm_config =
@@ -1162,11 +1287,13 @@ mod tests {
         }) if total == block.gas_used);
     }
 
-    #[tokio::test]
-    async fn sanity_execution_of_block() {
+    /// Database with the genesis block and a block of one transaction, a call to a contract that
+    /// writes a storage slot, and the state the block runs on. Returns the block and the code hash
+    /// of the contract as well.
+    pub(super) fn factory_with_sanity_block(
+    ) -> (ProviderFactory<MockNodeTypesWithDB>, SealedBlock<Block>, B256) {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
-        let input = ExecInput { target: Some(1), checkpoint: None };
         let mut genesis_rlp = hex!("f901faf901f5a00000000000000000000000000000000000000000000000000000000000000000a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa045571b40ae66ca7480791bbb2887286e4e4c4b1b298b191c889d6959023a32eda056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421a056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000083020000808502540be400808000a00000000000000000000000000000000000000000000000000000000000000000880000000000000000c0c0").as_slice();
         let genesis = SealedBlock::<Block>::decode(&mut genesis_rlp).unwrap();
         let mut block_rlp = hex!("f90262f901f9a075c371ba45999d87f4542326910a11af515897aebce5265d3f6acd1f1161f82fa01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018aa1fe0e6bc666dac8fc2697ff9baa098f2dcd87c8ae4083e7017a05456c14eea4b1db2032126e27b3b1563d57d7cc0a08151d548273f6683169524b66ca9fe338b9ce42bc3540046c828fd939ae23bcba03f4e5c2ec5b2170b711d97ee755c160457bb58d8daa338e835ec02ae6860bbabb901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000083020000018502540be40082a8798203e800a00000000000000000000000000000000000000000000000000000000000000000880000000000000000f863f861800a8405f5e10094100000000000000000000000000000000000000080801ba07e09e26678ed4fac08a249ebe8ed680bf9051a5e14ad223e4b2b9d26e0208f37a05f6e3f188e3e6eab7d7d3b6568f5eac7d687b08d307d3154ccd8c87b4630509bc0").as_slice();
@@ -1211,6 +1338,13 @@ mod tests {
             .unwrap();
         db_tx.put::<tables::Bytecodes>(code_hash, Bytecode::new_raw(code.to_vec().into())).unwrap();
         provider.commit().unwrap();
+        (factory, block, code_hash)
+    }
+
+    #[tokio::test]
+    async fn sanity_execution_of_block() {
+        let (factory, block, code_hash) = factory_with_sanity_block();
+        let input = ExecInput { target: Some(1), checkpoint: None };
 
         // execute
 
@@ -1771,7 +1905,7 @@ mod tests {
         ]);
 
         let provider = factory.database_provider_rw().unwrap();
-        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts()).unwrap();
+        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts(), 4).unwrap();
         provider.commit().unwrap();
 
         assert_eq!(account_history(&factory, ACCOUNT_A), vec![11, 12]);
@@ -1793,7 +1927,7 @@ mod tests {
         ]);
 
         let provider = factory.database_provider_rw().unwrap();
-        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts()).unwrap();
+        index_history_in_lockstep(&provider, 11..=12, &two_block_reverts(), 4).unwrap();
         provider.commit().unwrap();
 
         assert_eq!(account_history(&factory, ACCOUNT_A), vec![11, 12]);
@@ -1811,7 +1945,7 @@ mod tests {
         ]);
 
         let provider = factory.database_provider_rw().unwrap();
-        index_history_in_lockstep(&provider, 1..=2, &two_block_reverts()).unwrap();
+        index_history_in_lockstep(&provider, 1..=2, &two_block_reverts(), 4).unwrap();
         provider.commit().unwrap();
 
         assert_eq!(account_history(&factory, ACCOUNT_A), Vec::<BlockNumber>::new());
@@ -1868,25 +2002,48 @@ mod tests {
         (factory, chain_spec)
     }
 
+    fn v2_stage(
+        chain_spec: &Arc<reth_chainspec::ChainSpec>,
+        thresholds: ExecutionStageThresholds,
+    ) -> ExecutionStage<EthEvmConfig> {
+        ExecutionStage::new(
+            EthEvmConfig::new(chain_spec.clone()),
+            Arc::new(EthBeaconConsensus::new(chain_spec.clone())),
+            thresholds,
+            MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
+            ExExManagerHandle::empty(),
+        )
+    }
+
     fn execute_to(
         factory: &ProviderFactory<MockNodeTypesWithDB>,
         chain_spec: &Arc<reth_chainspec::ChainSpec>,
         target: BlockNumber,
     ) {
-        let mut stage = ExecutionStage::new(
-            EthEvmConfig::new(chain_spec.clone()),
-            Arc::new(EthBeaconConsensus::new(chain_spec.clone())),
-            ExecutionStageThresholds::default(),
-            MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD,
-            ExExManagerHandle::empty(),
-        );
-        let provider = factory.database_provider_rw().unwrap();
-        let checkpoint = provider.get_stage_checkpoint(StageId::Execution).unwrap();
-        let output =
-            stage.execute(&provider, ExecInput { target: Some(target), checkpoint }).unwrap();
-        assert!(output.done);
-        provider.save_stage_checkpoint(StageId::Execution, output.checkpoint).unwrap();
-        provider.commit().unwrap();
+        let mut stage = v2_stage(chain_spec, ExecutionStageThresholds::default());
+        assert_eq!(execute_stage_to(factory, &mut stage, target), 1);
+    }
+
+    /// Runs the stage up to `target`, committing after every batch as the pipeline does. Returns
+    /// the number of batches.
+    fn execute_stage_to(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        stage: &mut ExecutionStage<EthEvmConfig>,
+        target: BlockNumber,
+    ) -> usize {
+        let mut batches = 0;
+        loop {
+            let provider = factory.database_provider_rw().unwrap();
+            let checkpoint = provider.get_stage_checkpoint(StageId::Execution).unwrap();
+            let output =
+                stage.execute(&provider, ExecInput { target: Some(target), checkpoint }).unwrap();
+            provider.save_stage_checkpoint(StageId::Execution, output.checkpoint).unwrap();
+            provider.commit().unwrap();
+            batches += 1;
+            if output.done {
+                return batches
+            }
+        }
     }
 
     fn run_index_stages_to(factory: &ProviderFactory<MockNodeTypesWithDB>, target: BlockNumber) {
@@ -1941,5 +2098,81 @@ mod tests {
             state.basic_account(&COINBASE).unwrap().map(|account| account.balance),
             Some(reward)
         );
+    }
+
+    #[test]
+    fn prewarm_executes_transactions_on_an_older_state() {
+        let (factory, block, _) = factory_with_sanity_block();
+        let block = block.try_recover().unwrap();
+        let evm_config =
+            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().berlin_activated().build()));
+        let stop = AtomicBool::new(false);
+        let prewarm_block = || {
+            prewarm::prewarm_block(&evm_config, factory.latest().unwrap(), &block, || {
+                stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        };
+
+        assert_eq!(prewarm_block(), 1);
+
+        // In the committed state the sender is ahead of the nonce of its transaction and cannot
+        // pay for it, as when the block is executed for real later in the batch.
+        let provider = factory.provider_rw().unwrap();
+        provider
+            .tx_ref()
+            .put::<tables::PlainAccountState>(
+                block.senders()[0],
+                Account { nonce: 7, balance: U256::ZERO, bytecode_hash: None },
+            )
+            .unwrap();
+        provider.commit().unwrap();
+        assert_eq!(prewarm_block(), 1);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(prewarm_block(), 0);
+    }
+
+    #[test]
+    fn prewarm_does_not_change_what_execution_writes() {
+        const BLOCKS: u64 = 60;
+        let reward = U256::from(2_000_000_000_000_000_000u128);
+        let batches_of_seven = ExecutionStageThresholds {
+            max_blocks: Some(7),
+            max_changes: None,
+            max_cumulative_gas: None,
+            max_duration: None,
+        };
+
+        // More threads than blocks in a batch, and a failing state factory: either way the stage
+        // has to end up where it does without prewarming.
+        type MakePrewarm = fn(&ProviderFactory<MockNodeTypesWithDB>) -> ExecutionPrewarm;
+        let prewarms: [Option<MakePrewarm>; 3] = [
+            None,
+            Some(|factory| {
+                let factory = factory.clone();
+                ExecutionPrewarm::new(move || factory.latest(), 3)
+            }),
+            Some(|_| ExecutionPrewarm::new(|| Err(ProviderError::UnsupportedProvider), 2)),
+        ];
+        for prewarm in prewarms {
+            let (factory, chain_spec) = v2_factory_with_empty_blocks(BLOCKS);
+            execute_to(&factory, &chain_spec, 1);
+            run_index_stages_to(&factory, 1);
+
+            let mut stage = v2_stage(&chain_spec, batches_of_seven.clone());
+            if let Some(prewarm) = prewarm {
+                stage = stage.with_prewarm(prewarm(&factory));
+            }
+            // 59 blocks, and a batch ends with the eighth block: the threshold counts from zero.
+            assert_eq!(execute_stage_to(&factory, &mut stage, BLOCKS), 8);
+
+            assert_eq!(checkpoint(&factory, StageId::Execution), BLOCKS);
+            assert_eq!(checkpoint(&factory, StageId::IndexAccountHistory), BLOCKS);
+            assert_eq!(account_history(&factory, COINBASE), (1..=BLOCKS).collect::<Vec<_>>());
+            assert_eq!(
+                factory.latest().unwrap().basic_account(&COINBASE).unwrap().map(|a| a.balance),
+                Some(reward * U256::from(BLOCKS))
+            );
+        }
     }
 }

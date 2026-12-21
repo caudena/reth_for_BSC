@@ -150,11 +150,19 @@ max_changes = 5000000
 max_cumulative_gas = 1500000000 # 30_000_000 * 50_000
 # The maximum time spent on blocks processing before the execution stage commits.
 max_duration = '10m'
+# The number of threads that read the database pages a batch is saved to, and the history shards
+# it is appended to, before they are written. Zero turns these parallel reads off.
+prefetch_threads = 32
+# The number of threads that execute upcoming blocks ahead of time, to load the state they read
+# into memory. Zero turns this off.
+prewarm_threads = 16
 ```
 
 For all thresholds specified, the first to be hit will determine when the results are written to disk.
 
 Lower values correspond to more frequent disk writes, but also lower memory consumption. A lower value also negatively impacts sync speed, since reth keeps a cache around for the entire duration of blocks executed in the same range.
+
+The stage executes blocks one at a time and reads state one value at a time, and it saves a batch one entry at a time. With a state that does not fit in memory most of these reads wait for the disk. `prefetch_threads` and `prewarm_threads` do the reads ahead of time on other threads, so that the stage finds the data in memory. They only read, so they do not change what the stage writes.
 
 ### `prune`
 

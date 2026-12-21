@@ -46,6 +46,28 @@ pub trait DbTx: Debug + Send {
     fn entries<T: Table>(&self) -> Result<usize, DatabaseError>;
     /// Disables long-lived read transaction safety guarantees.
     fn disable_long_read_transaction_safety(&mut self);
+
+    /// Reads the database pages that hold `keys` into memory, using up to `threads` parallel
+    /// read-only transactions.
+    ///
+    /// Lookups that follow find their pages in memory instead of waiting for the disk one read at
+    /// a time. The parallel transactions see the last committed state, so entries written by this
+    /// transaction are not visible to them.
+    ///
+    /// This is a performance hint: results are never returned, and implementations that cannot
+    /// read in parallel do nothing.
+    fn prefetch<T: Table>(&self, _keys: &[T::Key], _threads: usize) -> Result<(), DatabaseError> {
+        Ok(())
+    }
+
+    /// Same as [`DbTx::prefetch`], for key and subkey pairs of a dup sorted table.
+    fn prefetch_dup<T: DupSort>(
+        &self,
+        _keys: &[(T::Key, T::SubKey)],
+        _threads: usize,
+    ) -> Result<(), DatabaseError> {
+        Ok(())
+    }
 }
 
 /// Read write transaction that allows writing to database

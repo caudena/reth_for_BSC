@@ -292,6 +292,12 @@ pub struct ExecutionConfig {
         )
     )]
     pub max_duration: Option<Duration>,
+    /// The number of threads that read the database pages a batch is saved to, and the history
+    /// shards it is appended to, before they are written. Zero turns these parallel reads off.
+    pub prefetch_threads: usize,
+    /// The number of threads that execute upcoming blocks ahead of time, to load the state they
+    /// read into memory. Zero turns this off.
+    pub prewarm_threads: usize,
 }
 
 impl Default for ExecutionConfig {
@@ -303,6 +309,8 @@ impl Default for ExecutionConfig {
             max_cumulative_gas: Some(30_000_000 * 50_000),
             // 10 minutes
             max_duration: Some(Duration::from_secs(10 * 60)),
+            prefetch_threads: 32,
+            prewarm_threads: 16,
         }
     }
 }

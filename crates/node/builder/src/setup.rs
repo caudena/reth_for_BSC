@@ -19,7 +19,7 @@ use reth_node_api::HeaderTy;
 use reth_provider::{providers::ProviderNodeTypes, ProviderFactory};
 use reth_stages::{
     prelude::DefaultStages,
-    stages::{EraImportSource, ExecutionStage},
+    stages::{EraImportSource, ExecutionPrewarm, ExecutionStage},
     Pipeline, StageSet,
 };
 use reth_static_file::StaticFileProducer;
@@ -109,6 +109,14 @@ where
 
     let prune_modes = prune_config.segments;
 
+    let execution_prewarm = ExecutionPrewarm::new(
+        {
+            let provider_factory = provider_factory.clone();
+            move || provider_factory.latest()
+        },
+        stage_config.execution.prewarm_threads,
+    );
+
     let pipeline = if is_triedb_active() {
         let pipeline = builder
             .with_tip_sender(tip_tx)
@@ -128,13 +136,17 @@ where
                 .builder()
                 .disable(reth_stages::StageId::MerkleExecute)
                 .disable(reth_stages::StageId::MerkleUnwind)
-                .set(ExecutionStage::new(
-                    evm_config,
-                    consensus,
-                    stage_config.execution.into(),
-                    stage_config.execution_external_clean_threshold(),
-                    exex_manager_handle,
-                )),
+                .set(
+                    ExecutionStage::new(
+                        evm_config,
+                        consensus,
+                        stage_config.execution.into(),
+                        stage_config.execution_external_clean_threshold(),
+                        exex_manager_handle,
+                    )
+                    .with_prefetch_threads(stage_config.execution.prefetch_threads)
+                    .with_prewarm(execution_prewarm),
+                ),
             )
             .build(provider_factory, static_file_producer);
 
@@ -159,13 +171,17 @@ where
                     prune_modes,
                     era_import_source,
                 )
-                .set(ExecutionStage::new(
-                    evm_config,
-                    consensus,
-                    stage_config.execution.into(),
-                    stage_config.execution_external_clean_threshold(),
-                    exex_manager_handle,
-                )),
+                .set(
+                    ExecutionStage::new(
+                        evm_config,
+                        consensus,
+                        stage_config.execution.into(),
+                        stage_config.execution_external_clean_threshold(),
+                        exex_manager_handle,
+                    )
+                    .with_prefetch_threads(stage_config.execution.prefetch_threads)
+                    .with_prewarm(execution_prewarm),
+                ),
             )
             .build(provider_factory, static_file_producer)
     };

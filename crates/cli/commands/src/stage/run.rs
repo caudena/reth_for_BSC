@@ -259,18 +259,21 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                     None,
                 ),
                 StageEnum::Execution => (
-                    Box::new(ExecutionStage::new(
-                        components.evm_config().clone(),
-                        Arc::new(components.consensus().clone()),
-                        ExecutionStageThresholds {
-                            max_blocks: Some(batch_size),
-                            max_changes: None,
-                            max_cumulative_gas: None,
-                            max_duration: None,
-                        },
-                        config.stages.merkle.incremental_threshold,
-                        ExExManagerHandle::empty(),
-                    )),
+                    Box::new(
+                        ExecutionStage::new(
+                            components.evm_config().clone(),
+                            Arc::new(components.consensus().clone()),
+                            ExecutionStageThresholds {
+                                max_blocks: Some(batch_size),
+                                max_changes: None,
+                                max_cumulative_gas: None,
+                                max_duration: None,
+                            },
+                            config.stages.merkle.incremental_threshold,
+                            ExExManagerHandle::empty(),
+                        )
+                        .with_prefetch_threads(config.stages.execution.prefetch_threads),
+                    ),
                     None,
                 ),
                 StageEnum::TxLookup => (

@@ -34,9 +34,12 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
-use tracing::instrument;
+use tracing::{instrument, warn};
 
 /// Returns [`WriteOptions`] with WAL sync enabled for crash durability.
 fn synced_write_options() -> WriteOptions {
@@ -152,6 +155,16 @@ const DEFAULT_COMPRESS_BUF_CAPACITY: usize = 4096;
 /// during large bulk writes. The consistency check on startup heals any crash
 /// that occurs between auto-commits.
 const DEFAULT_AUTO_COMMIT_THRESHOLD: usize = 4 * 1024 * 1024 * 1024;
+
+/// Number of keys a thread of [`RocksDBProvider::get_many`] takes at a time.
+const GET_MANY_BATCH_SIZE: usize = 256;
+
+/// Number of history keys whose last shards are loaded at a time, to bound the memory they take.
+const HISTORY_SHARD_WINDOW: usize = 65_536;
+
+/// Values a thread of [`RocksDBProvider::get_many`] has read: batches of them, each with the
+/// index of its first key.
+type GetManyBatches<V> = Vec<(usize, Vec<Option<V>>)>;
 
 /// Builder for [`RocksDBProvider`].
 pub struct RocksDBBuilder {
@@ -850,6 +863,73 @@ impl RocksDBProvider {
     /// Gets a value from the specified table.
     pub fn get<T: Table>(&self, key: T::Key) -> ProviderResult<Option<T::Value>> {
         self.get_encoded::<T>(&key.encode())
+    }
+
+    /// Gets the values of many keys from the specified table, in the order of the keys.
+    ///
+    /// The lookups run on up to `threads` threads. A lookup of a key that is not in the block
+    /// cache waits for the disk, and one after another those waits add up, while the disk can
+    /// serve many of them at once.
+    pub fn get_many<T: Table>(
+        &self,
+        keys: &[T::Key],
+        threads: usize,
+    ) -> ProviderResult<Vec<Option<T::Value>>> {
+        let threads = threads.min(keys.len().div_ceil(GET_MANY_BATCH_SIZE));
+        if threads <= 1 {
+            return keys.iter().map(|key| self.get::<T>(key.clone())).collect()
+        }
+
+        let next_batch = AtomicUsize::new(0);
+        let worker = || -> ProviderResult<GetManyBatches<T::Value>> {
+            let mut batches = Vec::new();
+            loop {
+                let start = next_batch.fetch_add(GET_MANY_BATCH_SIZE, Ordering::Relaxed);
+                let end = keys.len().min(start.saturating_add(GET_MANY_BATCH_SIZE));
+                let Some(batch) = keys.get(start..end) else { return Ok(batches) };
+                let values = batch
+                    .iter()
+                    .map(|key| self.get::<T>(key.clone()))
+                    .collect::<ProviderResult<Vec<_>>>()?;
+                batches.push((start, values));
+            }
+        };
+
+        let mut values = Vec::new();
+        values.resize_with(keys.len(), || None);
+        let results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads - 1);
+            for _ in 1..threads {
+                let spawned = std::thread::Builder::new()
+                    .name("rocksdb-get-many".to_string())
+                    .spawn_scoped(scope, worker);
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(err) => {
+                        warn!(target: "providers::rocksdb", %err, "Failed to start a reader thread");
+                        break
+                    }
+                }
+            }
+
+            // All threads take batches from the same queue, and the calling thread is one of them,
+            // so every key is read no matter how many of the others could be started.
+            let mut results = vec![worker()];
+            for handle in handles {
+                results
+                    .push(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            results
+        });
+        for batches in results {
+            for (start, batch) in batches? {
+                for (offset, value) in batch.into_iter().enumerate() {
+                    values[start + offset] = value;
+                }
+            }
+        }
+
+        Ok(values)
     }
 
     /// Gets a value from the specified table using pre-encoded key.
@@ -1861,6 +1941,45 @@ impl<'a> RocksDBBatch<'a> {
             return Ok(());
         }
 
+        let last_shard =
+            self.provider.get::<tables::AccountsHistory>(ShardedKey::new(address, u64::MAX))?;
+        self.append_to_account_history_shard(address, last_shard, indices)
+    }
+
+    /// Appends indices to the history shards of many accounts.
+    ///
+    /// Does what [`Self::append_account_history_shard`] does for every entry, and has the same
+    /// requirements, but loads the existing shards with [`RocksDBProvider::get_many`] on up to
+    /// `threads` threads.
+    pub fn append_account_history_shards(
+        &mut self,
+        history: impl IntoIterator<Item = (Address, Vec<u64>)>,
+        threads: usize,
+    ) -> ProviderResult<()> {
+        for window in &history.into_iter().chunks(HISTORY_SHARD_WINDOW) {
+            let window = window.collect::<Vec<_>>();
+            let keys = window
+                .iter()
+                .map(|(address, _)| ShardedKey::new(*address, u64::MAX))
+                .collect::<Vec<_>>();
+            let last_shards = self.provider.get_many::<tables::AccountsHistory>(&keys, threads)?;
+            for ((address, indices), last_shard) in window.into_iter().zip(last_shards) {
+                if !indices.is_empty() {
+                    self.append_to_account_history_shard(address, last_shard, indices)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends indices to the last shard of an account, which the caller has loaded, and writes
+    /// the result, split into several shards if it no longer fits in one.
+    fn append_to_account_history_shard(
+        &mut self,
+        address: Address,
+        last_shard: Option<BlockNumberList>,
+        indices: Vec<u64>,
+    ) -> ProviderResult<()> {
         debug_assert!(
             indices.windows(2).all(|w| w[0] < w[1]),
             "indices must be strictly increasing: {:?}",
@@ -1868,8 +1987,7 @@ impl<'a> RocksDBBatch<'a> {
         );
 
         let last_key = ShardedKey::new(address, u64::MAX);
-        let last_shard_opt = self.provider.get::<tables::AccountsHistory>(last_key.clone())?;
-        let mut last_shard = last_shard_opt.unwrap_or_else(BlockNumberList::empty);
+        let mut last_shard = last_shard.unwrap_or_else(BlockNumberList::empty);
 
         last_shard.append(indices).map_err(ProviderError::other)?;
 
@@ -1923,6 +2041,54 @@ impl<'a> RocksDBBatch<'a> {
             return Ok(());
         }
 
+        let last_shard = self
+            .provider
+            .get::<tables::StoragesHistory>(StorageShardedKey::last(address, storage_key))?;
+        self.append_to_storage_history_shard(address, storage_key, last_shard, indices)
+    }
+
+    /// Appends indices to the history shards of many storage slots.
+    ///
+    /// Does what [`Self::append_storage_history_shard`] does for every entry, and has the same
+    /// requirements, but loads the existing shards with [`RocksDBProvider::get_many`] on up to
+    /// `threads` threads.
+    pub fn append_storage_history_shards(
+        &mut self,
+        history: impl IntoIterator<Item = ((Address, B256), Vec<u64>)>,
+        threads: usize,
+    ) -> ProviderResult<()> {
+        for window in &history.into_iter().chunks(HISTORY_SHARD_WINDOW) {
+            let window = window.collect::<Vec<_>>();
+            let keys = window
+                .iter()
+                .map(|((address, storage_key), _)| StorageShardedKey::last(*address, *storage_key))
+                .collect::<Vec<_>>();
+            let last_shards = self.provider.get_many::<tables::StoragesHistory>(&keys, threads)?;
+            for (((address, storage_key), indices), last_shard) in
+                window.into_iter().zip(last_shards)
+            {
+                if !indices.is_empty() {
+                    self.append_to_storage_history_shard(
+                        address,
+                        storage_key,
+                        last_shard,
+                        indices,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends indices to the last shard of a storage slot, which the caller has loaded, and
+    /// writes the result, split into several shards if it no longer fits in one.
+    fn append_to_storage_history_shard(
+        &mut self,
+        address: Address,
+        storage_key: B256,
+        last_shard: Option<BlockNumberList>,
+        indices: Vec<u64>,
+    ) -> ProviderResult<()> {
         debug_assert!(
             indices.windows(2).all(|w| w[0] < w[1]),
             "indices must be strictly increasing: {:?}",
@@ -1930,8 +2096,7 @@ impl<'a> RocksDBBatch<'a> {
         );
 
         let last_key = StorageShardedKey::last(address, storage_key);
-        let last_shard_opt = self.provider.get::<tables::StoragesHistory>(last_key.clone())?;
-        let mut last_shard = last_shard_opt.unwrap_or_else(BlockNumberList::empty);
+        let mut last_shard = last_shard.unwrap_or_else(BlockNumberList::empty);
 
         last_shard.append(indices).map_err(ProviderError::other)?;
 
@@ -3308,6 +3473,97 @@ mod tests {
         let result =
             provider.snapshot().account_history_info(address, 150, Some(100), 150).unwrap();
         assert_eq!(result, HistoryInfo::MaybeInPlainState);
+    }
+
+    #[test]
+    fn get_many_returns_values_in_key_order() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+
+        // Every third account has no history.
+        let address = |i: u64| Address::left_padding_from(&i.to_be_bytes());
+        let mut batch = provider.batch();
+        for i in (0..3_000u64).filter(|i| i % 3 != 0) {
+            batch.append_account_history_shard(address(i), [i, i + 1]).unwrap();
+        }
+        batch.commit().unwrap();
+
+        let keys = (0..3_000).map(|i| ShardedKey::new(address(i), u64::MAX)).collect::<Vec<_>>();
+        let expected = (0..3_000u64)
+            .map(|i| (i % 3 != 0).then(|| vec![i, i + 1]))
+            .collect::<Vec<Option<Vec<u64>>>>();
+        // One thread, more threads than batches of keys, and fewer.
+        for threads in [0, 1, 4, 64] {
+            let values = provider.get_many::<tables::AccountsHistory>(&keys, threads).unwrap();
+            let values = values
+                .into_iter()
+                .map(|shard| shard.map(|shard| shard.iter().collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            assert_eq!(values, expected, "threads = {threads}");
+        }
+        assert!(provider.get_many::<tables::AccountsHistory>(&[], 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_shards_of_many_keys_match_those_appended_one_by_one() {
+        let one_by_one_dir = TempDir::new().unwrap();
+        let one_by_one =
+            RocksDBBuilder::new(one_by_one_dir.path()).with_default_tables().build().unwrap();
+        let many_dir = TempDir::new().unwrap();
+        let many = RocksDBBuilder::new(many_dir.path()).with_default_tables().build().unwrap();
+
+        let address = |i: u64| Address::left_padding_from(&i.to_be_bytes());
+        let slot = |i: u64| B256::left_padding_from(&(i * 7).to_be_bytes());
+        // The first round creates the shards, the second appends to them and adds new keys, more
+        // than are loaded at a time. One key gets more indices than fit in a shard, and one gets
+        // none.
+        const KEYS: u64 = HISTORY_SHARD_WINDOW as u64 + 900;
+        let rounds: [(u64, std::ops::Range<u64>); 2] = [(600, 0..10), (KEYS, 10..20)];
+        for (keys, blocks) in rounds {
+            let indices = |i: u64| -> Vec<u64> {
+                match i {
+                    3 => Vec::new(),
+                    5 if blocks.start == 0 => (0..=NUM_OF_INDICES_IN_SHARD as u64).collect(),
+                    5 => (NUM_OF_INDICES_IN_SHARD as u64 + 1..NUM_OF_INDICES_IN_SHARD as u64 + 9)
+                        .collect(),
+                    _ => blocks.clone().filter(|block| (block + i).is_multiple_of(2)).collect(),
+                }
+            };
+
+            let mut batch = one_by_one.batch();
+            for i in 0..keys {
+                batch.append_account_history_shard(address(i), indices(i)).unwrap();
+                batch.append_storage_history_shard(address(i), slot(i), indices(i)).unwrap();
+            }
+            batch.commit().unwrap();
+
+            let mut batch = many.batch();
+            batch
+                .append_account_history_shards((0..keys).map(|i| (address(i), indices(i))), 4)
+                .unwrap();
+            batch
+                .append_storage_history_shards(
+                    (0..keys).map(|i| ((address(i), slot(i)), indices(i))),
+                    4,
+                )
+                .unwrap();
+            batch.commit().unwrap();
+        }
+
+        for i in (0..1_000).chain((1_000..KEYS).step_by(97)).chain([KEYS - 1]) {
+            assert_eq!(
+                many.account_history_shards(address(i)).unwrap(),
+                one_by_one.account_history_shards(address(i)).unwrap(),
+                "account {i}"
+            );
+            assert_eq!(
+                many.storage_history_shards(address(i), slot(i)).unwrap(),
+                one_by_one.storage_history_shards(address(i), slot(i)).unwrap(),
+                "slot of account {i}"
+            );
+        }
+        assert_eq!(many.account_history_shards(address(5)).unwrap().len(), 2);
+        assert!(many.account_history_shards(address(3)).unwrap().is_empty());
     }
 
     #[test]
