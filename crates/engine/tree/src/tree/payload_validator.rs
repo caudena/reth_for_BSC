@@ -1142,6 +1142,12 @@ where
             let _ = valid_block_tx.send(());
         }
 
+        if self.config.skip_state_root_validation() {
+            let executed_block =
+                self.executed_block_without_trie_input(block, output, hashed_state);
+            return Ok((executed_block, timing_stats))
+        }
+
         // Pre-warm the overlay cache on the engine loop thread so changeset cache entries are
         // captured before the persistence pipeline can evict them. The provider is immediately
         // dropped here, releasing its MDBX read transaction. The background task opens a fresh
@@ -1158,6 +1164,33 @@ where
             overlay_factory,
         );
         Ok((executed_block, timing_stats))
+    }
+
+    /// Returns the executed block with only its own state changes.
+    ///
+    /// The merged changes of the in-memory ancestors only serve state root and proof calculation.
+    /// Without state root validation nothing reads them, but every block would keep its own copy,
+    /// so memory would grow with the square of the number of unpersisted blocks.
+    fn executed_block_without_trie_input(
+        &self,
+        block: RecoveredBlock<N::Block>,
+        execution_outcome: Arc<BlockExecutionOutput<N::Receipt>>,
+        hashed_state: LazyHashedPostState,
+    ) -> ExecutedBlock<N> {
+        let hashed_state = match hashed_state.try_into_inner() {
+            Ok(state) => state.into_sorted(),
+            Err(handle) => handle.get().clone_into_sorted(),
+        };
+
+        // Reverting persisted blocks looks up their trie changesets in the cache and recomputes
+        // missing ones from the trie tables, which are not maintained in this mode.
+        self.changeset_cache.register_pending(block.hash()).resolve(block.number(), Arc::default());
+
+        ExecutedBlock::new(
+            Arc::new(block),
+            execution_outcome,
+            ComputedTrieData::without_trie_input(Arc::new(hashed_state), Arc::default()),
+        )
     }
 
     /// Return sealed block header from database or in-memory state by hash.

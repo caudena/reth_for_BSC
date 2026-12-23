@@ -9,26 +9,41 @@ use crate::{
 };
 use reth_trie_db::ChangesetCache;
 
-use alloy_eips::eip1898::BlockWithParent;
+use alloy_consensus::{constants::GWEI_TO_WEI, proofs::calculate_withdrawals_root, Header};
+use alloy_eips::{
+    eip1898::BlockWithParent,
+    eip4895::{Withdrawal, Withdrawals},
+};
 use alloy_primitives::{
+    keccak256,
     map::{B256Map, B256Set},
-    Bytes, B256,
+    Address, Bytes, B256, U256,
 };
 use alloy_rlp::Decodable;
 use alloy_rpc_types_engine::{
     ExecutionData, ExecutionPayloadSidecar, ExecutionPayloadV1, ForkchoiceState,
 };
 use assert_matches::assert_matches;
-use reth_chain_state::{test_utils::TestBlockBuilder, BlockState, ComputedTrieData};
-use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
+use reth_chain_state::{
+    test_utils::TestBlockBuilder, BlockState, ComputedTrieData, DeferredTrieData,
+};
+use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthChainSpec, HOLESKY, MAINNET};
+use reth_db_common::init::init_genesis;
 use reth_engine_primitives::{EngineApiValidator, ForkchoiceStatus, NoopInvalidBlockHook};
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::EthEngineTypes;
-use reth_ethereum_primitives::{Block, EthPrimitives};
-use reth_evm_ethereum::MockEvmConfig;
-use reth_primitives_traits::Block as _;
-use reth_provider::test_utils::MockEthProvider;
+use reth_ethereum_primitives::{Block, BlockBody, EthPrimitives};
+use reth_evm_ethereum::{EthEvmConfig, MockEvmConfig};
+use reth_primitives_traits::{Account, Block as _};
+use reth_provider::{
+    providers::BlockchainProvider,
+    test_utils::{
+        create_test_provider_factory_with_chain_spec, MockEthProvider, MockNodeTypesWithDB,
+    },
+    StateProviderFactory, StateRootProvider,
+};
 use reth_tasks::spawn_os_thread;
+use reth_trie::HashedPostState;
 use std::{
     collections::BTreeMap,
     str::FromStr,
@@ -457,6 +472,103 @@ impl ValidatorTestHarness {
     /// Get validation metrics for testing
     fn validation_call_count(&self) -> usize {
         self.metrics.total_calls()
+    }
+}
+
+/// Validates blocks on a test database and keeps them in the tree without persisting them.
+struct UnpersistedChain {
+    validator: BasicEngineValidator<
+        BlockchainProvider<MockNodeTypesWithDB>,
+        EthEvmConfig,
+        MockEngineValidator,
+    >,
+    state: EngineApiTreeState<EthPrimitives>,
+    canonical_in_memory_state: CanonicalInMemoryState<EthPrimitives>,
+    provider: BlockchainProvider<MockNodeTypesWithDB>,
+    changeset_cache: ChangesetCache,
+    chain_spec: Arc<ChainSpec>,
+    head: SealedHeader,
+}
+
+impl UnpersistedChain {
+    fn new(config: TreeConfig) -> Self {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().shanghai_activated().build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let changeset_cache = ChangesetCache::new();
+        let head = SealedHeader::seal_slow(chain_spec.genesis_header().clone());
+
+        Self {
+            validator: BasicEngineValidator::new(
+                provider.clone(),
+                Arc::new(EthBeaconConsensus::new(chain_spec.clone())),
+                EthEvmConfig::new(chain_spec.clone()),
+                MockEngineValidator,
+                config,
+                Box::new(NoopInvalidBlockHook::default()),
+                changeset_cache.clone(),
+                reth_tasks::Runtime::test(),
+            ),
+            state: EngineApiTreeState::new(10, 10, 0, head.num_hash(), EngineApiKind::Ethereum),
+            canonical_in_memory_state: CanonicalInMemoryState::with_head(head.clone(), None, None),
+            provider,
+            changeset_cache,
+            chain_spec,
+            head,
+        }
+    }
+
+    /// The account credited by the withdrawal of the given block.
+    fn recipient(block_number: u64) -> Address {
+        Address::with_last_byte(block_number as u8)
+    }
+
+    /// Returns a valid child of the current head that changes a single, previously unused account.
+    fn next_block(&self) -> SealedBlock<Block> {
+        let number = self.head.number + 1;
+        let withdrawals = Withdrawals::new(vec![Withdrawal {
+            index: number,
+            validator_index: number,
+            address: Self::recipient(number),
+            amount: 1,
+        }]);
+        let accounts = (1..=number).map(|number| {
+            let account = Account { balance: U256::from(GWEI_TO_WEI), ..Default::default() };
+            (keccak256(Self::recipient(number)), Some(account))
+        });
+        let state_root = self
+            .provider
+            .latest()
+            .unwrap()
+            .state_root(HashedPostState::default().with_accounts(accounts))
+            .unwrap();
+        let timestamp = self.head.timestamp + 12;
+        let header = Header {
+            parent_hash: self.head.hash(),
+            number,
+            timestamp,
+            gas_limit: self.head.gas_limit,
+            base_fee_per_gas: self.chain_spec.next_block_base_fee(&self.head, timestamp),
+            withdrawals_root: Some(calculate_withdrawals_root(&withdrawals)),
+            state_root,
+            ..Default::default()
+        };
+        Block { header, body: BlockBody { withdrawals: Some(withdrawals), ..Default::default() } }
+            .seal_slow()
+    }
+
+    /// Validates the next block.
+    fn validate_next(&mut self) -> ExecutedBlock {
+        let block = self.next_block();
+        let ctx = TreeCtx::new(&mut self.state, &self.canonical_in_memory_state);
+        self.validator.validate_block(block, ctx).expect("block is valid").0
+    }
+
+    /// Keeps the block in the tree as the new head.
+    fn insert(&mut self, block: ExecutedBlock) {
+        self.head = block.recovered_block().clone_sealed_header();
+        self.state.tree_state.insert_executed(block);
     }
 }
 
@@ -1525,6 +1637,76 @@ fn test_validate_block_multiple_scenarios() {
         "At least invalid block validations should have executed (got {})",
         total_calls
     );
+}
+
+/// Nothing reads the state of the in-memory ancestors when the state root is not calculated. If
+/// every block kept it, memory would grow with the square of the number of unpersisted blocks.
+#[test]
+fn test_skip_state_root_blocks_hold_only_their_own_changes() {
+    let config = TreeConfig::default().with_skip_state_root_validation(true);
+    let mut chain = UnpersistedChain::new(config);
+
+    for number in 1..=3 {
+        let block = chain.validate_next();
+
+        let changed: Vec<_> =
+            block.hashed_state().accounts.iter().map(|(address, _)| *address).collect();
+        assert_eq!(changed, [keccak256(UnpersistedChain::recipient(number))]);
+        assert!(block.trie_input().is_none(), "block {number} holds the changes of its ancestors");
+
+        chain.insert(block);
+    }
+}
+
+/// Resolving the trie data of the ancestors takes longer the more blocks are not persisted yet, so
+/// a block must not wait for it when the state root is not calculated.
+#[test]
+fn test_skip_state_root_leaves_trie_data_of_ancestors_untouched() {
+    let config = TreeConfig::default().with_skip_state_root_validation(true);
+    let mut chain = UnpersistedChain::new(config);
+
+    let mut parent = chain.validate_next();
+    let unresolved = Arc::new(HashedPostState::default());
+    parent.trie_data = DeferredTrieData::pending(
+        unresolved.clone(),
+        Arc::default(),
+        chain.head.hash(),
+        Vec::new(),
+    );
+    chain.insert(parent);
+
+    chain.validate_next();
+
+    // The deferred trie data releases its input once it has been resolved.
+    assert_eq!(Arc::strong_count(&unresolved), 2, "the trie data of the parent was resolved");
+}
+
+/// Reverting persisted blocks reads their trie changesets from the cache. Without an entry they are
+/// recomputed from trie tables, which are not maintained when the state root is not calculated.
+#[test]
+fn test_skip_state_root_caches_empty_trie_changesets() {
+    let config = TreeConfig::default().with_skip_state_root_validation(true);
+    let mut chain = UnpersistedChain::new(config);
+
+    let block = chain.validate_next();
+
+    let changesets = chain.changeset_cache.get(&block.recovered_block().hash());
+    assert!(changesets.expect("block has trie changesets").is_empty());
+}
+
+/// State roots on top of in-memory blocks are calculated from the changes of all of them.
+#[test]
+fn test_state_root_validation_keeps_changes_of_ancestors() {
+    let mut chain = UnpersistedChain::new(TreeConfig::default());
+
+    for number in 1..=3 {
+        let block = chain.validate_next();
+
+        let trie_input = block.trie_input().expect("block has a trie input");
+        assert_eq!(trie_input.state.accounts.len(), number);
+
+        chain.insert(block);
+    }
 }
 
 /// Test suite for the `check_invalid_ancestors` method
